@@ -4,6 +4,8 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { analyzeRepo, GhostCodeError } from "@/lib/api";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 
 export default function AnalyzeForm() {
   const router = useRouter();
@@ -34,31 +36,37 @@ export default function AnalyzeForm() {
   return (
     <div>
       <form onSubmit={onSubmit} className="flex flex-col gap-3 sm:flex-row">
-        <input
+        <Input
           type="url"
           required
           value={url}
           onChange={(e) => setUrl(e.target.value)}
           placeholder="https://github.com/your-org/your-repo"
           aria-label="GitHub repository URL"
-          className="w-full rounded-md border border-line bg-surface px-4 py-3 font-mono text-sm placeholder:text-ink-soft/60 focus:border-accent focus:outline-none"
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? "analyze-error" : undefined}
+          className="h-12 px-4 font-mono"
         />
-        <button
+        <Button
           type="submit"
-          disabled={busy}
-          className="shrink-0 rounded-md bg-accent px-6 py-3 font-medium text-on-accent hover:bg-accent-deep disabled:opacity-60"
+          size="lg"
+          loading={busy}
+          className="shrink-0"
         >
           {busy ? "Starting..." : "Analyze this repo"}
-        </button>
+        </Button>
       </form>
       {error && (
-        <p role="alert" className="mt-3 text-sm text-clay">
+        <p id="analyze-error" role="alert" className="mt-3 text-sm text-clay">
           {error}
         </p>
       )}
       <p className="mt-3 text-sm text-ink-soft">
         Free for public repos. No credit card required.{" "}
-        <Link href="/report/sample" className="underline hover:text-ink">
+        <Link
+          href="/report/sample"
+          className="underline transition-colors hover:text-ink"
+        >
           See a sample report
         </Link>
       </p>
