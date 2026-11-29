@@ -9,7 +9,7 @@ export default function SiteFooter() {
             href="https://github.com/abdullah129026"
             target="_blank"
             rel="noreferrer"
-            className="underline hover:text-ink"
+            className="underline transition-colors hover:text-ink"
           >
             Muhammad Abdullah Shah
           </a>
