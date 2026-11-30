@@ -933,3 +933,75 @@ def test_call_edges_annotated_receiver_unresolvable_type(tmp_path):
                 receiver_types={"store": ["Missing"]}),
     ]
     assert call_edges(root, records) == []
+
+
+def test_assignment_receiver_keeps_imported_method_live(tmp_path):
+    """`store = Store()` then `store.create()`: the constructed receiver
+    resolves create() to Store.create in store.py, not a ghost."""
+    (tmp_path / "store.py").write_text(
+        "class Store:\n"
+        "    def create(self):\n"
+        "        return 1\n"
+        "    def delete(self):\n"
+        "        return 0\n")
+    (tmp_path / "app.py").write_text(
+        "from store import Store\n"
+        "\n"
+        "store = Store()\n"
+        "store.create()\n")
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    report = detect_ghosts(records, graph)
+    sym_ghosts = {(_norm_path(s["path"]), s["name"])
+                  for s in report["symbols"]}
+    assert ("store.py", "create") not in sym_ghosts
+    assert ("store.py", "delete") in sym_ghosts
+
+
+def test_assignment_receiver_same_file_keeps_method_live(tmp_path):
+    # Same shape with the class defined in the calling file.
+    (tmp_path / "app.py").write_text(
+        "class Store:\n"
+        "    def create(self):\n"
+        "        return 1\n"
+        "    def delete(self):\n"
+        "        return 0\n"
+        "\n"
+        "store = Store()\n"
+        "store.create()\n")
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    report = detect_ghosts(records, graph)
+    sym_ghosts = {(_norm_path(s["path"]), s["name"])
+                  for s in report["symbols"]}
+    assert ("app.py", "create") not in sym_ghosts
+    assert ("app.py", "delete") in sym_ghosts
+
+
+def test_factory_assignment_receiver_leaves_method_ghost(tmp_path):
+    # Control for the tests above: a lowercase factory call records no
+    # type, so create() cannot be chased to Store and stays a ghost.
+    (tmp_path / "store.py").write_text(
+        "class Store:\n"
+        "    def create(self):\n"
+        "        return 1\n")
+    (tmp_path / "app.py").write_text(
+        "from store import Store\n"
+        "\n"
+        "def make_store():\n"
+        "    return Store()\n"
+        "\n"
+        "store = make_store()\n"
+        "store.create()\n")
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    report = detect_ghosts(records, graph)
+    sym_ghosts = {(_norm_path(s["path"]), s["name"])
+                  for s in report["symbols"]}
+    assert ("store.py", "create") in sym_ghosts

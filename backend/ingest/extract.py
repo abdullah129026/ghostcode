@@ -128,12 +128,45 @@ def _record_receiver_type(receiver_types, name, type_node):
     name is annotated twice (different functions, same name)."""
     if name is None or type_node is None or name.type != "identifier":
         return
-    text = _type_text(type_node)
-    if not text:
+    _record_receiver_text(receiver_types, name, _type_text(type_node))
+
+
+def _record_receiver_text(receiver_types, name, text):
+    if name is None or name.type != "identifier" or not text:
         return
     seen = receiver_types.setdefault(_text(name), [])
     if text not in seen:
         seen.append(text)
+
+
+def _constructor_type(callee):
+    """Type text for a constructor callee (`Store`, `ns.Store`), or None
+    when the last name is not Capitalized: a lowercase factory call is
+    a function, not a class, and must not invent an edge."""
+    if not callee:
+        return None
+    head = callee.rpartition(".")[2]
+    return callee if head and head[0].isupper() else None
+
+
+def _record_assignment_receiver(receiver_types, node):
+    """`store = Store()` / `a = b = Store()`: a plain assignment whose
+    right side constructs a Capitalized class records the receiver's
+    type, so the resolver can chase store.create() to Store.create."""
+    left = node.child_by_field_name("left")
+    right = node.child_by_field_name("right")
+    if right is not None and right.type == "assignment":
+        _record_assignment_receiver(receiver_types, right)
+        right = right.child_by_field_name("right")
+    if left is None or left.type != "identifier":
+        return
+    if right is None or right.type != "call":
+        return
+    func = right.child_by_field_name("function")
+    if func is None:
+        return
+    _record_receiver_text(receiver_types, left,
+                          _constructor_type(_text(func)))
 
 
 def _extract_python(root):
@@ -165,6 +198,8 @@ def _extract_python(root):
             _record_receiver_type(receiver_types,
                                   node.child_by_field_name("left"),
                                   node.child_by_field_name("type"))
+            # `store = Store()`: the constructed receiver's type.
+            _record_assignment_receiver(receiver_types, node)
         elif node.type == "typed_parameter":
             # `def make(store: Store)`: the parameter's annotation.
             # The name is the first child; the type is the `type` field.
@@ -350,6 +385,14 @@ def _extract_js(root):
             _record_receiver_type(receiver_types,
                                   node.child_by_field_name("name"),
                                   node.child_by_field_name("type"))
+            # `const store = new Store()`: the constructed receiver.
+            value = node.child_by_field_name("value")
+            if value is not None and value.type == "new_expression":
+                ctor = value.child_by_field_name("constructor")
+                if ctor is not None:
+                    _record_receiver_text(
+                        receiver_types, node.child_by_field_name("name"),
+                        _constructor_type(_text(ctor)))
         elif node.type in ("required_parameter", "optional_parameter"):
             # `function make(store: Store)`: the parameter's annotation.
             _record_receiver_type(receiver_types,
@@ -384,6 +427,16 @@ def _extract_js(root):
                 calls.append(schema.call_record(ref, None, _lineno(node)))
         elif node.type == "assignment_expression":
             exports.extend(_js_cjs_export(node))
+            # `store = new Store();`: the constructed receiver.
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if (left is not None and left.type == "identifier"
+                    and right is not None
+                    and right.type == "new_expression"):
+                ctor = right.child_by_field_name("constructor")
+                if ctor is not None:
+                    _record_receiver_text(receiver_types, left,
+                                          _constructor_type(_text(ctor)))
     return imports, defs, exports, calls, default_export, receiver_types
 
 

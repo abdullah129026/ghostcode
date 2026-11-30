@@ -290,7 +290,46 @@ def test_js_receiver_type_annotations():
     assert record["receiver_types"] == {"store": ["Store"]}
 
 
-def test_unannotated_assignment_records_no_receiver_type():
-    # A plain assignment carries no type, so nothing is recorded for it.
-    record = extract_file("a.py", b"store = Store()\nstore.create()\n")
+def test_python_assignment_constructor_records_receiver_type():
+    # `store = Store()` constructs a class, so the receiver's type is
+    # recorded just like an annotation: the resolver needs it to chase
+    # store.create(). A dotted constructor keeps its module qualifier.
+    record = extract_file("a.py", b"store = Store()\nstore.create()\n"
+                                   b"other = mod.Store()\n")
+    assert record["receiver_types"] == {"store": ["Store"],
+                                        "other": ["mod.Store"]}
+
+
+def test_python_chained_assignment_records_each_receiver_type():
+    # `a = b = Store()` constructs one instance bound to both names.
+    record = extract_file("a.py", b"a = b = Store()\n")
+    assert record["receiver_types"] == {"a": ["Store"], "b": ["Store"]}
+
+
+def test_python_factory_assignment_records_no_receiver_type():
+    # A lowercase factory call is a function, not a class: guessing a
+    # type for it would invent edges, so nothing is recorded.
+    record = extract_file("a.py", b"store = make_store()\nstore.create()\n")
+    assert record["receiver_types"] == {}
+
+
+def test_js_new_expression_records_receiver_type():
+    # `const store = new Store()` constructs a class, so the receiver's
+    # type is recorded, dotted constructors included.
+    record = extract_file("a.ts", b"const store = new Store();\n"
+                                   b"let other = new ns.Store();\n")
+    assert record["receiver_types"] == {"store": ["Store"],
+                                        "other": ["ns.Store"]}
+
+
+def test_js_plain_assignment_new_records_receiver_type():
+    # A bare `store = new Store();` statement records the type too.
+    record = extract_file("a.js", b"store = new Store();\nstore.create();\n")
+    assert record["receiver_types"] == {"store": ["Store"]}
+
+
+def test_js_factory_call_records_no_receiver_type():
+    # A factory call without `new` is a function call, not a
+    # construction: nothing is recorded for it.
+    record = extract_file("a.ts", b"const store = createStore();\n")
     assert record["receiver_types"] == {}
