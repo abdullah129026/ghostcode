@@ -29,7 +29,11 @@ export default function Reveal({
     if (!el) return;
     const obs = new IntersectionObserver(
       ([entry]) => setState(entry.isIntersecting ? "shown" : "hidden"),
-      { rootMargin: "0px 0px -8% 0px", threshold: 0.05 },
+      // Positive bottom margin: the trigger fires ~12% of the viewport
+      // BEFORE the element enters view. A negative margin did the opposite
+      // and left a tall element straddling the fold (e.g. the sample report
+      // card, top 867px in a 900px viewport) permanently hidden at rest.
+      { rootMargin: "0px 0px 12% 0px", threshold: 0.05 },
     );
     obs.observe(el);
     return () => obs.disconnect();
