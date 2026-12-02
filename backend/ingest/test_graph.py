@@ -46,6 +46,57 @@ def test_js_fixture_exact_ghost_set():
                    ("orphan.js", "lost")}
 
 
+def test_py_receivers_fixture_exact_ghost_set():
+    """Receiver patterns, Python (v2 item 1): one fixture repo per
+    pattern, each store in its own file so a broken pattern cannot hide
+    behind another pattern calling the same method name.
+
+    Live (resolved, so not ghosts): same.py::create (annotated, same
+    file), imported_store.py::create (annotated via from-import),
+    qualified_store.py::create (module-qualified annotation),
+    assigned_store.py::create (`store = Store()`),
+    chained_store.py::create (`a = b = Store()`, both names).
+    Ghosts: every never-called `delete`, plus the two controls:
+    factory_store.py::create (lowercase factory records no type) and
+    state.py::allow (chained attribute receiver, still open).
+    """
+    report = _fixture_ghosts("py_receivers")
+    assert report["schema"] == schema.SCHEMA_VERSION
+    assert report["files"] == []
+    got = {(_norm_path(s["path"]), s["name"]) for s in report["symbols"]}
+    assert got == {("same.py", "delete"),
+                   ("imported_store.py", "delete"),
+                   ("qualified_store.py", "delete"),
+                   ("assigned_store.py", "delete"),
+                   ("chained_store.py", "delete"),
+                   ("factory_store.py", "create"),
+                   ("factory_store.py", "delete"),
+                   ("state.py", "allow")}
+
+
+def test_js_receivers_fixture_exact_ghost_set():
+    """Receiver patterns, JS/TS (v2 item 1): same shape as the Python
+    fixture, each store in its own file.
+
+    Live (resolved, so not ghosts): constStore.js::create
+    (`const store = new Store()`), bareStore.js::create
+    (`store = new Store()`), typedStore.ts::create (annotated parameter).
+    Ghosts: every never-called `delete`, plus the two controls:
+    factoryStore.js::create (factory call without `new` records no
+    type) and state.js::allow (chained attribute receiver, still open).
+    """
+    report = _fixture_ghosts("js_receivers")
+    assert report["schema"] == schema.SCHEMA_VERSION
+    assert report["files"] == []
+    got = {(_norm_path(s["path"]), s["name"]) for s in report["symbols"]}
+    assert got == {("constStore.js", "delete"),
+                   ("bareStore.js", "delete"),
+                   ("factoryStore.js", "create"),
+                   ("factoryStore.js", "delete"),
+                   ("typedStore.ts", "delete"),
+                   ("state.js", "allow")}
+
+
 def test_resolve_python_absolute_and_relative(tmp_path):
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "__init__.py").write_text("")

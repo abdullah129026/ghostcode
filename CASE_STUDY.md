@@ -85,7 +85,11 @@ Documented, not hidden:
   assignment receivers (`store = Store()`,
   `const store = new Store()`) since slice 2, for Python and
   TypeScript, whether the class is defined in the same file or
-  imported by name.
+  imported by name. Every pattern above is pinned by regression
+  fixtures under backend/ingest/fixtures/ (`py_receivers`,
+  `js_receivers`), asserting the exact ghost sets including the two
+  controls that must stay unresolved; the py_app and js_app ghost
+  sets are unchanged.
 - React lifecycle methods (`render`, `getDerivedStateFromError`) and
   framework config methods (`rewrites()` in `next.config.js`).
 - Test fixtures with their own import roots nested inside the repo.

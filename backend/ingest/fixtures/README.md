@@ -44,3 +44,51 @@ symbols = {`utils.py::stale`, `pkg/core.py::internal`, `truly_dead.py::gone`}.
 
 Expected: files = {`orphan.js`};
 symbols = {`lib.js::unused`, `cjs.js::stringify`, `orphan.js::lost`}.
+
+## Rules pinned by py_receivers
+
+One small repo per receiver pattern (v2 item 1), each store class in
+its own file so a broken pattern cannot hide behind another pattern
+calling the same method name. `main.py` imports every pattern module
+so none of them is a file ghost.
+
+- `same.py`: annotated receiver in the same file (`store: Store`, then
+  `store.create()` keeps `create` live, `delete` is a ghost).
+- `imported.py` + `imported_store.py`: annotated receiver via
+  from-import.
+- `qualified.py` + `qualified_store.py`: module-qualified annotation
+  (`s: qualified_store.Store`).
+- `assigned.py` + `assigned_store.py`: assignment-tracked receiver
+  (`store = Store()`).
+- `chained.py` + `chained_store.py`: chained assignment
+  (`a = b = Store()`, both `a.create()` and `b.create()` resolve).
+- `factory.py` + `factory_store.py`: control, a lowercase factory
+  (`store = make_store()`) records no type, so `create` stays a ghost.
+- `chained_attr.py` + `state.py`: control, `app.state.x.allow()` is a
+  documented open pattern, so `allow` stays a ghost.
+
+Expected: files = {};
+symbols = {`same.py::delete`, `imported_store.py::delete`,
+`qualified_store.py::delete`, `assigned_store.py::delete`,
+`chained_store.py::delete`, `factory_store.py::create`,
+`factory_store.py::delete`, `state.py::allow`}.
+
+## Rules pinned by js_receivers
+
+Same shape as py_receivers, for JS/TS (v2 item 1). `index.js` is an
+entry point by the root-index convention and imports every pattern
+module.
+
+- `const.js` + `constStore.js`: `const store = new Store()`.
+- `bare.js` + `bareStore.js`: bare assignment `store = new Store()`.
+- `typed.ts` + `typedStore.ts`: annotated parameter (`store: Store`).
+- `factory.js` + `factoryStore.js`: control, `createStore()` without
+  `new` records no type, so `create` stays a ghost.
+- `chained.js` + `app.js` + `state.js`: control,
+  `app.state.x.allow()` is a documented open pattern, so `allow`
+  stays a ghost.
+
+Expected: files = {};
+symbols = {`constStore.js::delete`, `bareStore.js::delete`,
+`factoryStore.js::create`, `factoryStore.js::delete`,
+`typedStore.ts::delete`, `state.js::allow`}.
