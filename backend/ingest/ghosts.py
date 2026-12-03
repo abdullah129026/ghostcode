@@ -47,6 +47,43 @@ def _is_framework_entry(base):
     return len(parts) >= 2 and parts[-1] == "config"  # next/vite/jest/...
 
 
+# React class lifecycle methods: invoked by the framework, never
+# called by name in user code (GhostCode v2 item 2, slice 1).
+# `constructor` is already live by its own rule below.
+_REACT_LIFECYCLE_METHODS = {
+    "render", "getDerivedStateFromError", "getDerivedStateFromProps",
+    "componentDidMount", "componentDidUpdate", "componentWillUnmount",
+    "shouldComponentUpdate", "getSnapshotBeforeUpdate",
+    "componentDidCatch", "UNSAFE_componentWillMount",
+    "UNSAFE_componentWillReceiveProps", "UNSAFE_componentWillUpdate",
+}
+# Bases that unambiguously mark a React component class, as written
+# in the `extends` clause.
+_REACT_COMPONENT_BASES = {"React.Component", "React.PureComponent"}
+# Bare bases that mark one only when the file imports from "react"
+# (a `Component` from any other library is not a React component).
+_REACT_BARE_BASES = {"Component", "PureComponent"}
+
+
+def _react_component_classes(records):
+    """(path, class name) pairs that are React component classes."""
+    components = set()
+    for record in records:
+        if record["language"] not in ("javascript", "typescript", "tsx"):
+            continue
+        imports_react = any(
+            imp.get("module") == "react" for imp in record["imports"])
+        for definition in record["defs"]:
+            if definition["kind"] != "class":
+                continue
+            bases = definition.get("bases") or []
+            if (any(b in _REACT_COMPONENT_BASES for b in bases)
+                    or (imports_react
+                        and any(b in _REACT_BARE_BASES for b in bases))):
+                components.add((record["path"], definition["name"]))
+    return components
+
+
 def _parts(path):
     return path.replace(os.sep, "/").split("/")
 
@@ -89,6 +126,7 @@ def live_symbols(records, graph):
     by_path = {r["path"]: r for r in records}
     tests = {path for path in by_path if _is_test_file(path)}
     entries = entry_files(records)
+    react_components = _react_component_classes(records)
     live = set()
     for (path, _kind, name), ids in index.items():
         if name.startswith("__") and name.endswith("__") and len(name) > 4:
@@ -97,6 +135,19 @@ def live_symbols(records, graph):
         elif name == "constructor":
             # Invoked by `new`, never called by name.
             live.update(ids)
+        elif (_kind == "method" and name in _REACT_LIFECYCLE_METHODS
+              and any((graph.nodes[sid].get("file"),
+                       graph.nodes[sid].get("parent")) in react_components
+                      for sid in ids)):
+            # React invokes these on component classes; no static call
+            # edge ever points at them. Checked per node, because two
+            # classes in one file can share a method name and only one
+            # of them is a component. A `render` on a non-component
+            # class stays flaggable.
+            live.update(sid for sid in ids
+                        if (graph.nodes[sid].get("file"),
+                            graph.nodes[sid].get("parent"))
+                        in react_components)
         elif path in tests:
             # Test functions are discovered by the runner, not called
             # in code; without this every test would be a ghost.

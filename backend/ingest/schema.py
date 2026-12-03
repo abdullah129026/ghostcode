@@ -4,7 +4,7 @@ The schema version is bumped whenever a field is added, renamed, or
 removed, so old reports and the dashboard can keep reading what they know.
 """
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def file_record(path, language, loc, imports, defs, exports, calls,
@@ -42,7 +42,7 @@ def import_record(module, names=(), alias=None, lineno=None, kind="import"):
 
 
 def def_record(kind, name, lineno, end_lineno, parent=None,
-               decorated=False):
+               decorated=False, bases=()):
     return {
         "kind": kind,  # "function" | "class" | "method"
         "name": name,
@@ -53,6 +53,11 @@ def def_record(kind, name, lineno, end_lineno, parent=None,
         # the runtime invokes or transforms it, so no static call edge
         # ever points at it. Added in schema 2 (Day 7 dogfood).
         "decorated": decorated,
+        # Superclass expressions as written, e.g. ["React.Component"].
+        # Recorded for JS/TS classes only (GhostCode v2 item 2): the
+        # ghost detector uses them to tell a React component class
+        # from any other class. Added in schema 5.
+        "bases": list(bases),
     }
 
 

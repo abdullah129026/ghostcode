@@ -81,6 +81,25 @@ def _enclosing_class(ancestors):
     return None
 
 
+def _js_superclass(node):
+    """Text of the `extends X` expression of a JS/TS class, or None.
+
+    The heritage is a `class_heritage` child holding an
+    `extends_clause`; its first named child is the expression
+    (`React.Component`, `Component`, `mixin(Base)`). Anything that is
+    not a plain identifier or member expression simply never matches
+    a framework base later, which is the safe direction.
+    """
+    for child in node.children:
+        if child.type == "class_heritage":
+            for grand in child.children:
+                if grand.type == "extends_clause":
+                    for expr in grand.children:
+                        if expr.is_named:
+                            return _text(expr)
+    return None
+
+
 def extract_file(path, source):
     """Parse one file's bytes, return a schema.file_record dict.
 
@@ -369,8 +388,14 @@ def _extract_js(root):
             parent = _enclosing_class(ancestors)
             if kind == "function" and parent:
                 kind = "method"
+            bases = ()
+            if kind == "class":
+                superclass = _js_superclass(node)
+                if superclass is not None:
+                    bases = (superclass,)
             defs.append(schema.def_record(kind, _text(name), _lineno(node),
-                                          _end_lineno(node), parent))
+                                          _end_lineno(node), parent,
+                                          bases=bases))
         elif node.type == "method_definition":
             name = node.child_by_field_name("name")
             if name is not None:

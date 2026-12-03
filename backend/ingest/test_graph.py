@@ -468,7 +468,68 @@ def test_constructor_and_dts_symbols_are_live(tmp_path):
     assert ("types.d.ts", "render") not in sym_ghosts
 
 
-def test_resolve_js_at_alias(tmp_path):
+def test_react_lifecycle_methods_are_live(tmp_path):
+    """v2 item 2 slice 1: React invokes lifecycle methods on component
+    classes, so `render` and `getDerivedStateFromError` are never
+    ghosts there. The rule stays tight: the same method name on a
+    class that is not a React component is still flaggable, and a
+    bare `Component` base only counts when the file imports react.
+    """
+    (tmp_path / "components.tsx").write_text(
+        "import React, { Component } from \"react\";\n"
+        "\n"
+        "export class Boundary extends React.Component {\n"
+        "  static getDerivedStateFromError(e) { return { e }; }\n"
+        "  componentDidCatch(e) {}\n"
+        "  render() { return null; }\n"
+        "  helper() { return 1; }\n"
+        "}\n"
+        "\n"
+        "export class Plain extends Component {\n"
+        "  render() { return null; }\n"
+        "}\n"
+        "\n"
+        "class Renderer {\n"
+        "  render() { return null; }\n"
+        "}\n"
+        "\n"
+        "class Custom extends Widget {\n"
+        "  render() { return null; }\n"
+        "}\n")
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    report = detect_ghosts(records, graph)
+    sym_ghosts = {(_norm_path(s["path"]), s["name"])
+                  for s in report["symbols"]}
+    assert ("components.tsx", "getDerivedStateFromError") not in sym_ghosts
+    assert ("components.tsx", "componentDidCatch") not in sym_ghosts
+    assert ("components.tsx", "helper") in sym_ghosts
+    assert ("components.tsx", "render") in sym_ghosts  # Renderer, Custom
+    # Exactly the two non-component renders are ghosts; the component
+    # renders are live, so the name appears twice, not four times.
+    renders = [s for s in report["symbols"] if s["name"] == "render"]
+    assert len(renders) == 2
+
+
+def test_bare_component_without_react_import_is_not_live(tmp_path):
+    """A class extending a bare `Component` from another library is
+    not a React component: its lifecycle-named methods stay ghosts."""
+    (tmp_path / "other.tsx").write_text(
+        "import { Component } from \"mylib\";\n"
+        "\n"
+        "export class Mine extends Component {\n"
+        "  render() { return null; }\n"
+        "}\n")
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    report = detect_ghosts(records, graph)
+    sym_ghosts = {(_norm_path(s["path"]), s["name"])
+                  for s in report["symbols"]}
+    assert ("other.tsx", "render") in sym_ghosts
     """Day 7 dogfood: the frontend imports everything via `@/`.
 
     `@/lib/format` mirrors the Next.js tsconfig default `@/* -> ./*`:

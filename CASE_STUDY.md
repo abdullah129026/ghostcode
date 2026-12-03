@@ -90,8 +90,15 @@ Documented, not hidden:
   `js_receivers`), asserting the exact ghost sets including the two
   controls that must stay unresolved; the py_app and js_app ghost
   sets are unchanged.
-- React lifecycle methods (`render`, `getDerivedStateFromError`) and
-  framework config methods (`rewrites()` in `next.config.js`).
+- React lifecycle methods (`render`, `getDerivedStateFromError`) now
+  resolve since v2 item 2 slice 1: a method in the React lifecycle
+  set is live when its class extends `React.Component` /
+  `React.PureComponent`, or a bare `Component` / `PureComponent`
+  with a `react` import in the file. The same method name on a
+  non-component class stays flaggable, pinned by tests. Anonymous
+  default-export class components (no class name to match) are still
+  open, as are framework config methods (`rewrites()` in
+  `next.config.js`), which are v2 item 2 slice 2.
 - Test fixtures with their own import roots nested inside the repo.
   Monorepo-aware analysis is explicitly out of scope for v1.
 
