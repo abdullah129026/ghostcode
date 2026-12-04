@@ -121,6 +121,22 @@ def test_pipeline_walk_error_maps_to_repo_too_large(monkeypatch):
     assert exc_info.value.code == "repo_too_large"
 
 
+def test_pipeline_oversize_sources_maps_to_repo_too_large(monkeypatch):
+    """Security pass 2026-12-04 (F2): a repo whose total source passes
+    the aggregate budget fails the job as repo_too_large, the same
+    verdict as the walk cap, instead of a generic analysis failure."""
+    from engines import SourceTooLargeError
+
+    monkeypatch.setattr(
+        jobs, "read_sources",
+        mock.Mock(side_effect=SourceTooLargeError(
+            "total source size exceeds 1024 bytes")),
+    )
+    with pytest.raises(JobFailed) as exc_info:
+        jobs._run_pipeline(FIXTURE, "acme/widgets")
+    assert exc_info.value.code == "repo_too_large"
+
+
 def test_pipeline_oserror_maps_to_unreadable_checkout(monkeypatch):
     monkeypatch.setattr(
         jobs, "analyze", mock.Mock(side_effect=OSError("disk gone"))

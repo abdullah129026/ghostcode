@@ -16,7 +16,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from engines import read_sources
+from engines import SourceTooLargeError, read_sources
 from engines.report import build_report
 from ingest.cli import analyze
 from ingest.graph import add_resolved_edges, build_graph
@@ -125,8 +125,12 @@ def _run_pipeline(root: str, label: str) -> dict:
         )
     graph = build_graph(records)
     add_resolved_edges(graph, records, root)
+    try:
+        sources = read_sources(root, records)
+    except SourceTooLargeError as exc:
+        raise JobFailed("repo_too_large", str(exc))
     return build_report(
-        records, graph, read_sources(root, records), repo_label=label
+        records, graph, sources, repo_label=label
     )
 
 

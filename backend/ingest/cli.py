@@ -17,7 +17,7 @@ from .graph import add_resolved_edges, build_graph, graph_json
 from .walk import walk_repo, WalkError
 from . import schema
 
-from engines import read_sources
+from engines import SourceTooLargeError, read_sources
 from engines.report import build_report
 
 
@@ -56,8 +56,12 @@ def main(argv=None):
     if args.report:
         graph = build_graph(records)
         add_resolved_edges(graph, records, args.repo)
-        payload = build_report(records, graph,
-                               read_sources(args.repo, records),
+        try:
+            sources = read_sources(args.repo, records)
+        except SourceTooLargeError as exc:
+            print(f"ghostcode: {exc}", file=sys.stderr)
+            return 2
+        payload = build_report(records, graph, sources,
                                repo_label=args.repo)
     elif args.ghosts:
         graph = build_graph(records)
