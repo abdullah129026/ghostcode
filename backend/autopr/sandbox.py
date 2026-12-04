@@ -24,9 +24,11 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 
 from api.security import env_int
 
@@ -38,6 +40,10 @@ log = logging.getLogger("ghostcode.autopr.sandbox")
 SANDBOX_TIMEOUT = env_int("GHOSTCODE_SANDBOX_TIMEOUT", 600)
 SANDBOX_MEM_MB = env_int("GHOSTCODE_SANDBOX_MEM_MB", 2048)
 LOG_TAIL_LINES = 40
+# Bytes of child output the parent keeps per stream. A printing test
+# can otherwise grow the API worker without bound (security pass
+# 2026-12-04, F1); the tail contract below only needs the end of it.
+_CAPTURE_LIMIT = 1024 * 1024
 
 _PYTEST_MARKERS = (
     "pytest.ini",
@@ -124,16 +130,64 @@ def _scrubbed_env(home: str) -> dict:
     }
 
 
+def _drain(stream, sink: bytearray) -> None:
+    """Drain one pipe, keeping only the last _CAPTURE_LIMIT bytes.
+
+    The head is discarded, not the tail: _tail() and the pass-count
+    summary only ever read the end of the output."""
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            sink.extend(chunk)
+            if len(sink) > _CAPTURE_LIMIT:
+                del sink[:len(sink) - _CAPTURE_LIMIT]
+    finally:
+        stream.close()
+
+
 def _run(argv: list, root: str, env: dict, timeout: int) -> subprocess.CompletedProcess:
-    return subprocess.run(
+    """Run a sandboxed command with bounded output capture.
+
+    The child runs in its own process group (start_new_session), so a
+    timeout kills the whole group: a test that backgrounds a child
+    must not outlive the job (security pass 2026-12-04, F4). A
+    grandchild that calls setsid() itself still escapes the group
+    kill; that needs a cgroup, which the $0 host does not offer.
+    """
+    proc = subprocess.Popen(
         argv,
         cwd=root,
         env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
         preexec_fn=_child_limits(),
     )
+    out, err = bytearray(), bytearray()
+    readers = [
+        threading.Thread(target=_drain, args=(proc.stdout, out),
+                         daemon=True),
+        threading.Thread(target=_drain, args=(proc.stderr, err),
+                         daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # the child (and its group) already died
+        proc.wait()
+        raise
+    for reader in readers:
+        reader.join()
+    return subprocess.CompletedProcess(
+        argv, proc.returncode,
+        out.decode("utf-8", "replace"), err.decode("utf-8", "replace"))
 
 
 def _tail(proc: subprocess.CompletedProcess) -> str:

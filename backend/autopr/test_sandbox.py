@@ -219,6 +219,57 @@ def test_sandbox_env_caps_fall_back_and_read(monkeypatch):
     assert (sb.SANDBOX_TIMEOUT, sb.SANDBOX_MEM_MB) == (600, 2048)
 
 
+def test_run_caps_captured_output(tmp_path):
+    """Security pass 2026-12-04 (F1): a printing test must not grow the
+    API worker without bound. _run keeps only the tail of each stream
+    (1 MB), so a ~2 MB flood is truncated to its end, not held whole."""
+    import sys
+
+    code = (
+        "for i in range(20000): print(f'line {i} ' + 'x' * 100)"
+    )
+    proc = sandbox._run(
+        [sys.executable, "-c", code], str(tmp_path),
+        sandbox._scrubbed_env(str(tmp_path)), timeout=120)
+    assert proc.returncode == 0
+    assert len(proc.stdout.encode()) <= 1024 * 1024
+    assert "line 19999" in proc.stdout  # the tail survives
+    assert "line 0 " not in proc.stdout  # the head is discarded
+
+
+def test_run_kills_detached_grandchild_on_timeout(tmp_path):
+    """Security pass 2026-12-04 (F4): a test that backgrounds a child
+    must not leave it running after the sandbox timeout kills the job.
+    The grandchild shares the job's process group, so killing the
+    group on timeout takes it too."""
+    import sys
+    import time
+
+    (tmp_path / "grandchild.py").write_text(
+        "import os, time\n"
+        "here = os.path.dirname(os.path.abspath(__file__))\n"
+        "open(os.path.join(here, 'grandchild.pid'), 'w').write(str(os.getpid()))\n"
+        "for _ in range(300):\n"
+        "    with open(os.path.join(here, 'beat'), 'a') as f:\n"
+        "        f.write('beat\\n')\n"
+        "    time.sleep(0.2)\n")
+    (tmp_path / "spawner.py").write_text(
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, 'grandchild.py'])\n"
+        "time.sleep(30)\n")
+    with pytest.raises(subprocess.TimeoutExpired):
+        sandbox._run(
+            [sys.executable, "spawner.py"], str(tmp_path),
+            sandbox._scrubbed_env(str(tmp_path)), timeout=2)
+    pid = int((tmp_path / "grandchild.pid").read_text())
+    time.sleep(1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    size_then = (tmp_path / "beat").stat().st_size
+    time.sleep(1)
+    assert (tmp_path / "beat").stat().st_size == size_then
+
+
 def test_child_limits_apply_rlimits_in_subprocess():
     """_child_limits is the sandbox's core isolation guarantee, so it
     must be proven in a real child process, never in-process (it would
