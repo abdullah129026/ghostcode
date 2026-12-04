@@ -97,8 +97,11 @@ Documented, not hidden:
   with a `react` import in the file. The same method name on a
   non-component class stays flaggable, pinned by tests. Anonymous
   default-export class components (no class name to match) are still
-  open, as are framework config methods (`rewrites()` in
-  `next.config.js`), which are v2 item 2 slice 2.
+  open. Framework config methods (`rewrites()`, `redirects()`,
+  `headers()` in `next.config.js`) now resolve since v2 item 2
+  slice 2: a method in the Next.js config set is live in a
+  `next.config.*` file, while the same name elsewhere, and any other
+  method in the config, stay flaggable, pinned by tests.
 - Test fixtures with their own import roots nested inside the repo.
   Monorepo-aware analysis is explicitly out of scope for v1.
 

@@ -530,6 +530,40 @@ def test_bare_component_without_react_import_is_not_live(tmp_path):
     sym_ghosts = {(_norm_path(s["path"]), s["name"])
                   for s in report["symbols"]}
     assert ("other.tsx", "render") in sym_ghosts
+
+
+def test_next_config_methods_are_live(tmp_path):
+    """v2 item 2 slice 2: Next.js invokes rewrites/redirects/headers on
+    the config object, so they are never ghosts in next.config.*. The
+    rule stays tight: the same method name in any other file, and a
+    non-framework method in the config itself, stay flaggable.
+    """
+    (tmp_path / "next.config.js").write_text(
+        "/** @type {import('next').NextConfig} */\n"
+        "const nextConfig = {\n"
+        "  async rewrites() { return []; },\n"
+        "  async redirects() { return []; },\n"
+        "  async headers() { return []; },\n"
+        "  helper() { return 1; },\n"
+        "};\n"
+        "module.exports = nextConfig;\n")
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "router.js").write_text(
+        "export const routes = {\n"
+        "  rewrites() { return []; },\n"
+        "};\n")
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    report = detect_ghosts(records, graph)
+    sym_ghosts = {(_norm_path(s["path"]), s["name"])
+                  for s in report["symbols"]}
+    assert ("next.config.js", "rewrites") not in sym_ghosts
+    assert ("next.config.js", "redirects") not in sym_ghosts
+    assert ("next.config.js", "headers") not in sym_ghosts
+    assert ("next.config.js", "helper") in sym_ghosts
+    assert ("lib/router.js", "rewrites") in sym_ghosts
     """Day 7 dogfood: the frontend imports everything via `@/`.
 
     `@/lib/format` mirrors the Next.js tsconfig default `@/* -> ./*`:

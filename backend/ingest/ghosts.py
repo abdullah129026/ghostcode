@@ -64,6 +64,20 @@ _REACT_COMPONENT_BASES = {"React.Component", "React.PureComponent"}
 # (a `Component` from any other library is not a React component).
 _REACT_BARE_BASES = {"Component", "PureComponent"}
 
+# Next.js config methods: invoked by the framework on the exported
+# config object, never called by name in user code (GhostCode v2 item
+# 2, slice 2). Only the async hook forms are methods in the object
+# literal; `webpack` / `generateBuildId` are usually arrow-function
+# properties and are not recorded as defs at all.
+_NEXT_CONFIG_METHODS = {"rewrites", "redirects", "headers"}
+
+
+def _is_next_config_file(path):
+    """True for next.config.<js|ts|mjs|cjs|mts|cts> at any depth."""
+    base = _parts(path)[-1]
+    name, dot, ext = base.rpartition(".")
+    return bool(dot) and name == "next.config" and ext in _JS_EXTENSIONS
+
 
 def _react_component_classes(records):
     """(path, class name) pairs that are React component classes."""
@@ -148,6 +162,13 @@ def live_symbols(records, graph):
                         if (graph.nodes[sid].get("file"),
                             graph.nodes[sid].get("parent"))
                         in react_components)
+        elif (_kind == "method" and name in _NEXT_CONFIG_METHODS
+              and _is_next_config_file(path)):
+            # Next.js invokes these on the config object; no static
+            # call edge ever points at them. The filename check keeps
+            # the rule tight: a `rewrites` method anywhere else, and
+            # any other method in the config, stay flaggable.
+            live.update(ids)
         elif path in tests:
             # Test functions are discovered by the runner, not called
             # in code; without this every test would be a ghost.
