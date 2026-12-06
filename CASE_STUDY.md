@@ -101,7 +101,11 @@ Documented, not hidden:
   `headers()` in `next.config.js`) now resolve since v2 item 2
   slice 2: a method in the Next.js config set is live in a
   `next.config.*` file, while the same name elsewhere, and any other
-  method in the config, stay flaggable, pinned by tests.
+  method in the config, stay flaggable, pinned by tests. Both rules
+  are pinned end to end since v2 item 2 slice 3 by the
+  `js_framework` fixture repo (React class components plus a custom
+  next.config, zero framework false positives in its exact ghost
+  set).
 - Test fixtures with their own import roots nested inside the repo.
   Monorepo-aware analysis is explicitly out of scope for v1.
 

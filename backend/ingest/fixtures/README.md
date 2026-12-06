@@ -92,3 +92,29 @@ Expected: files = {};
 symbols = {`constStore.js::delete`, `bareStore.js::delete`,
 `factoryStore.js::create`, `factoryStore.js::delete`,
 `typedStore.ts::delete`, `state.js::allow`}.
+
+## Rules pinned by js_framework
+
+One small app (v2 item 2) with React class components and a custom
+next.config, so the framework rules are pinned end to end instead of
+only in tmp-path unit tests. `index.js` is an entry point by the
+root-index convention and imports the component file and the router;
+`next.config.js` is an entry by framework rule.
+
+- `components.tsx`: `Boundary extends React.Component` and
+  `Page extends Component` (with a react import) are component
+  classes, so `getDerivedStateFromError`, `componentDidCatch`,
+  `componentDidMount`, and `render` on them are live. `helper` on
+  Boundary is still a ghost. `Renderer` and `Custom extends Widget`
+  are not components, so their `render` methods stay ghosts, and the
+  unexported unused classes themselves are ghosts too.
+- `next.config.js`: `rewrites`, `redirects`, and `headers` are live;
+  `helper` in the same object is a ghost.
+- `lib/router.js`: control, `rewrites` in any other file stays a
+  ghost.
+
+Expected: files = {};
+symbols = {`components.tsx::Custom`, `components.tsx::Renderer`,
+`components.tsx::helper`, `components.tsx::render` (x2, one per
+non-component class), `lib/router.js::rewrites`,
+`next.config.js::helper`}.

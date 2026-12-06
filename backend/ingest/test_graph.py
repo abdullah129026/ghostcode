@@ -97,6 +97,37 @@ def test_js_receivers_fixture_exact_ghost_set():
                    ("state.js", "allow")}
 
 
+def test_js_framework_fixture_exact_ghost_set():
+    """Framework awareness, JS/TS (v2 item 2): one fixture repo with
+    React class components and a custom next.config.
+
+    Live (framework-invoked, so not ghosts): every lifecycle method
+    on the two component classes (`Boundary` extends React.Component,
+    `Page` extends a bare Component with a react import) and
+    rewrites/redirects/headers in next.config.js.
+    Ghosts: the `helper` on Boundary and in next.config.js, the two
+    `render` methods on non-component classes (Renderer, Custom),
+    the unexported unused classes themselves, and the `rewrites`
+    control in lib/router.js. No file ghosts: index.js is the root
+    entry, components.tsx and lib/router.js are imported, and
+    next.config.js is an entry by framework rule.
+    """
+    report = _fixture_ghosts("js_framework")
+    assert report["schema"] == schema.SCHEMA_VERSION
+    assert report["files"] == []
+    got = {(_norm_path(s["path"]), s["name"]) for s in report["symbols"]}
+    assert got == {("components.tsx", "Custom"),
+                   ("components.tsx", "Renderer"),
+                   ("components.tsx", "helper"),
+                   ("components.tsx", "render"),
+                   ("lib/router.js", "rewrites"),
+                   ("next.config.js", "helper")}
+    # Two non-component renders share the name; the set collapses
+    # them, so count them: the component renders are live.
+    renders = [s for s in report["symbols"] if s["name"] == "render"]
+    assert len(renders) == 2
+
+
 def test_resolve_python_absolute_and_relative(tmp_path):
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "__init__.py").write_text("")
