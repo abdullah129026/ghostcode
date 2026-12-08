@@ -61,6 +61,22 @@ class JobStore:
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
         self._max_jobs = max_jobs
+        # Last finished report per repo label, so a re-analysis can carry
+        # a "diff" section (v2 item 3). Bounded like the job registry:
+        # one entry per distinct repo, oldest dropped past the cap.
+        self._latest_by_repo: dict[str, dict] = {}
+
+    def latest_report(self, repo: str) -> dict | None:
+        """The last finished report for this repo label, if any."""
+        with self._lock:
+            return self._latest_by_repo.get(repo)
+
+    def remember_report(self, repo: str, report: dict) -> None:
+        with self._lock:
+            self._latest_by_repo[repo] = report
+            while len(self._latest_by_repo) > self._max_jobs:
+                oldest = next(iter(self._latest_by_repo))
+                del self._latest_by_repo[oldest]
 
     def create(self, repo_url: str) -> Job:
         job = Job(
@@ -114,7 +130,7 @@ def _clone(repo_url: str, dest: str) -> None:
         raise JobFailed("clone_failed", detail[:300] or "git clone failed")
 
 
-def _run_pipeline(root: str, label: str) -> dict:
+def _run_pipeline(root: str, label: str, previous_report=None) -> dict:
     try:
         records = analyze(root)
     except WalkError as exc:
@@ -130,7 +146,8 @@ def _run_pipeline(root: str, label: str) -> dict:
     except SourceTooLargeError as exc:
         raise JobFailed("repo_too_large", str(exc))
     return build_report(
-        records, graph, sources, repo_label=label
+        records, graph, sources, repo_label=label,
+        previous_report=previous_report,
     )
 
 
@@ -149,8 +166,10 @@ def run_job(store: JobStore, job_id: str) -> None:
         # Revisit if giant repos show up in practice.
         with tempfile.TemporaryDirectory(prefix="ghostcode-") as tmp:
             _clone(job.repo_url, tmp)
-            job.report = _run_pipeline(tmp, job.repo)
+            previous = store.latest_report(job.repo)
+            job.report = _run_pipeline(tmp, job.repo, previous)
         job.status = "done"
+        store.remember_report(job.repo, job.report)
         log.info("job done job_id=%s repo=%s", job.id, job.repo)
     except JobFailed as exc:
         job.status = "error"

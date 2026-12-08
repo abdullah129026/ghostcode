@@ -45,6 +45,33 @@ def test_main_report_flag_prints_full_report(capsys):
     assert payload["summary"]["files"] > 0
     assert payload["summary"]["ghost_files"] == 1
     assert "graph" in payload and "cost_model" in payload
+    assert "diff" not in payload  # no previous report given
+
+
+def test_main_report_previous_flag_carries_diff(tmp_path, capsys):
+    """--report --previous <report.json>: the printed report diffs
+    against the previous run of the same repo."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "main.py").write_text(
+        'from live import run\n\nif __name__ == "__main__":\n    run()\n')
+    (repo / "live.py").write_text("def run():\n    print('live')\n")
+    (repo / "dead.py").write_text("VALUE = 42\n")
+    before = _run(capsys, [str(repo), "--report"])
+    prev = tmp_path / "prev.json"
+    prev.write_text(json.dumps(before))
+    (repo / "dead.py").unlink()
+    after = _run(capsys, [str(repo), "--report", "--previous", str(prev)])
+    diff = after["diff"]
+    assert [g["path"] for g in diff["resolved_ghosts"]] == ["dead.py"]
+    assert diff["new_ghosts"] == []
+    assert diff["risk_moves"] == []
+
+
+def test_main_report_previous_unreadable_returns_2(tmp_path, capsys):
+    assert cli.main([PY_APP, "--report", "--previous",
+                     str(tmp_path / "nope.json")]) == 2
+    assert "cannot read previous report" in capsys.readouterr().err
 
 
 def test_main_returns_2_for_missing_repo(capsys):

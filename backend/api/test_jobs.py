@@ -46,6 +46,46 @@ def test_successful_job_serves_fixture_report(monkeypatch):
     assert not os.path.exists(record["dest"])
 
 
+def test_second_job_for_same_repo_carries_diff(monkeypatch):
+    """V2 item 3: re-analyzing the same repo diffs against the last
+    finished report for that repo label. The second clone drops the
+    fixture's only file ghost, so the diff names exactly that file
+    resolved and nothing else; the first job has no diff section."""
+    calls = {"n": 0}
+
+    def varying_clone(repo_url, dest):
+        calls["n"] += 1
+        for name in os.listdir(FIXTURE):
+            src = os.path.join(FIXTURE, name)
+            dst = os.path.join(dest, name)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst)
+            else:
+                shutil.copy2(src, dst)
+        if calls["n"] == 2:
+            os.unlink(os.path.join(dest, "truly_dead.py"))
+
+    monkeypatch.setattr(jobs, "_clone", varying_clone)
+    store = JobStore()
+    first = store.create("https://github.com/acme/widgets.git")
+    run_job(store, first.id)
+    assert first.status == "done"
+    assert "diff" not in first.report
+    second = store.create("https://github.com/acme/widgets.git")
+    run_job(store, second.id)
+    assert second.status == "done"
+    diff = second.report["diff"]
+    # truly_dead.py holds one unused def, so its deletion resolves the
+    # file ghost and that symbol ghost, and nothing else.
+    assert {(g["ghost_kind"], g["path"], g.get("name"))
+            for g in diff["resolved_ghosts"]} == {
+                ("file", "truly_dead.py", None),
+                ("symbol", "truly_dead.py", "gone")}
+    assert diff["new_ghosts"] == []
+    assert diff["risk_moves"] == []
+    assert diff["old_generated_at"] == first.report["generated_at"]
+
+
 def test_clone_failure_settles_as_job_error(monkeypatch):
     def boom(repo_url, dest):
         raise JobFailed("clone_failed", "nope")

@@ -15,17 +15,20 @@ def _write(tmp_path, rel, text):
     path.write_text(text)
 
 
-def _report(tmp_path):
-    _write(tmp_path, "main.py",
-           'from live import run\n\nif __name__ == "__main__":\n    run()\n')
-    _write(tmp_path, "live.py", "def run():\n    print('live')\n")
-    _write(tmp_path, "dead.py", "def gone():\n    return 1\n")
-    root = str(tmp_path)
+def _build(root, previous_report=None):
     records = analyze(root)
     graph = build_graph(records)
     add_resolved_edges(graph, records, root)
     return build_report(records, graph, read_sources(root, records),
-                        repo_label=root)
+                        repo_label=root, previous_report=previous_report)
+
+
+def _report(tmp_path, previous_report=None):
+    _write(tmp_path, "main.py",
+           'from live import run\n\nif __name__ == "__main__":\n    run()\n')
+    _write(tmp_path, "live.py", "def run():\n    print('live')\n")
+    _write(tmp_path, "dead.py", "def gone():\n    return 1\n")
+    return _build(str(tmp_path), previous_report)
 
 
 def test_report_contract(tmp_path):
@@ -87,3 +90,38 @@ def test_cli_report_flag(tmp_path, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["schema"] == REPORT_SCHEMA
     assert payload["summary"]["files"] == 1
+
+
+def test_report_without_previous_has_no_diff(tmp_path):
+    assert "diff" not in _report(tmp_path)
+
+
+def test_report_diff_section_names_deleted_file(tmp_path):
+    """The scope's done criterion at report level: analyzing the same
+    repo twice with one file deleted in between produces a diff that
+    names exactly that file as resolved and nothing else. dead.py
+    holds a bare value, not a def, so it is a file ghost only and its
+    deletion resolves nothing else."""
+    _write(tmp_path, "main.py",
+           'from live import run\n\nif __name__ == "__main__":\n    run()\n')
+    _write(tmp_path, "live.py", "def run():\n    print('live')\n")
+    _write(tmp_path, "dead.py", "VALUE = 42\n")
+    before = _build(str(tmp_path))
+    (tmp_path / "dead.py").unlink()
+    after = _build(str(tmp_path), before)
+    diff = after["diff"]
+    assert diff is not None
+    assert {(g["ghost_kind"], g["path"], g.get("name"))
+            for g in diff["resolved_ghosts"]} == {
+                ("file", "dead.py", None)}
+    assert diff["new_ghosts"] == []
+    assert diff["risk_moves"] == []
+    assert diff["repo"] == before["repo"]
+    assert diff["old_generated_at"] == before["generated_at"]
+
+
+def test_report_diff_none_when_previous_schema_differs(tmp_path):
+    before = _report(tmp_path)
+    before["schema"] = REPORT_SCHEMA + 1
+    after = _build(str(tmp_path), before)
+    assert after["diff"] is None

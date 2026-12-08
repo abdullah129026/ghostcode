@@ -32,6 +32,10 @@ def parse_args(argv=None):
     parser.add_argument("--report", action="store_true",
                         help="print the full analysis report "
                              "(scored ghosts, debt, cost model)")
+    parser.add_argument("--previous", metavar="REPORT_JSON",
+                        help="with --report: a previous report JSON for the "
+                             "same repo; the printed report carries a "
+                             "\"diff\" section against it")
     return parser.parse_args(argv)
 
 
@@ -61,8 +65,18 @@ def main(argv=None):
         except SourceTooLargeError as exc:
             print(f"ghostcode: {exc}", file=sys.stderr)
             return 2
+        previous = None
+        if args.previous:
+            try:
+                with open(args.previous, encoding="utf-8") as handle:
+                    previous = json.load(handle)
+            except (OSError, ValueError) as exc:
+                print(f"ghostcode: cannot read previous report: {exc}",
+                      file=sys.stderr)
+                return 2
         payload = build_report(records, graph, sources,
-                               repo_label=args.repo)
+                               repo_label=args.repo,
+                               previous_report=previous)
     elif args.ghosts:
         graph = build_graph(records)
         add_resolved_edges(graph, records, args.repo)

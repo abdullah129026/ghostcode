@@ -12,6 +12,7 @@ from ingest.ghosts import detect_ghosts
 from ingest.graph import file_id
 
 from . import cost, deadcode, debt, llm_pricing
+from .diff import compare_reports
 
 REPORT_SCHEMA = 2
 
@@ -51,15 +52,23 @@ def _export_graph(graph, records, ghost_paths):
     }
 
 
-def build_report(records, graph, sources, repo_label="local"):
-    """Assemble the full analysis report from pipeline outputs."""
+def build_report(records, graph, sources, repo_label="local",
+                 previous_report=None):
+    """Assemble the full analysis report from pipeline outputs.
+
+    previous_report, when given, is the last report for the same repo:
+    the returned report carries a "diff" section naming what moved
+    (see engines/diff.py). A previous report with a different schema
+    or repo is not comparable; the diff is then None instead of failing
+    the fresh analysis. With no previous report there is no "diff" key.
+    """
     ghosts = detect_ghosts(records, graph)
     scored = deadcode.score_ghosts(ghosts, records, sources)
     cost_summary = cost.summarize(scored, records, graph, sources)
     debt_report = debt.analyze_debt(records, graph, sources)
     enriched = cost_summary["ghosts"]
     ghost_paths = {g["path"] for g in enriched if g["ghost_kind"] == "file"}
-    return {
+    report = {
         "schema": REPORT_SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "repo": repo_label,
@@ -87,3 +96,9 @@ def build_report(records, graph, sources, repo_label="local"):
                 cost_summary["ghost_loc"]),
         },
     }
+    if previous_report is not None:
+        try:
+            report["diff"] = compare_reports(previous_report, report)
+        except ValueError:
+            report["diff"] = None
+    return report
