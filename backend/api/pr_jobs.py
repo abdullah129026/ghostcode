@@ -122,7 +122,7 @@ def run_pr_job(
         branch = f"ghostcode/safe-delete-{job.id[:8]}"
         authed = github_pr.authed_clone_url(analysis.repo_url, token)
         with tempfile.TemporaryDirectory(prefix="ghostcode-pr-") as tmp:
-            github_pr.clone_repo(analysis.repo_url, token, tmp)
+            github_pr.clone_repo(analysis.repo_url, tmp)
             github_pr.create_delete_commit(tmp, selected, branch)
             passed, summary, _tail = sandbox.run_tests(tmp)
             job.test_summary = summary

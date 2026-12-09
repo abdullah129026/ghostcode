@@ -5,9 +5,11 @@ commit, push, and the PyGithub pull-request creation. The token lives
 only in this call stack. Nothing here persists it, and every error
 path redacts it before it can reach a log line or an API response.
 
-The authenticated URL is passed as a one-shot argument to `git push`
-and never written into the repo's config, so a discarded clone leaves
-no credential behind.
+The clone is anonymous: public repos need no token to clone, and git
+stores the clone URL in the clone's .git/config, where the repo's own
+test suite runs next. The authenticated URL is passed as a one-shot
+argument to `git push` only, and never written into the repo's config,
+so a discarded clone leaves no credential behind.
 """
 
 import logging
@@ -90,8 +92,16 @@ def authed_clone_url(canonical_url: str, token: str) -> str:
     )
 
 
-def clone_repo(canonical_url: str, token: str, dest: str) -> None:
-    _clone(authed_clone_url(canonical_url, token), dest, token=token)
+def clone_repo(canonical_url: str, dest: str) -> None:
+    """Clone a public repo anonymously, with no token in the URL.
+
+    The token is deliberately not used here: git stores the clone URL
+    in the clone's .git/config, and the repo's own test suite runs
+    inside that clone next, so an authed URL would hand the token to
+    untrusted repo code. The token goes only to `git push`, as a
+    one-shot argument (see push_branch).
+    """
+    _clone(canonical_url, dest)
 
 
 def _inside(root: str, rel: str) -> str:

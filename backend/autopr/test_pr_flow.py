@@ -61,7 +61,7 @@ def harness(tmp_path, monkeypatch):
     src.mkdir()
     calls = {}
 
-    def fake_clone(url, token, dest):
+    def fake_clone(url, dest):
         shutil.copytree(src, dest, dirs_exist_ok=True)
 
     def fake_push(root, branch, authed_url, token):

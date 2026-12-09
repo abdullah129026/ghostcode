@@ -1,5 +1,7 @@
 import os
 import subprocess
+from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -96,6 +98,73 @@ def test_authed_clone_url_splices_token():
     url = authed_clone_url("https://github.com/o/r.git", TOKEN)
     assert url == f"https://{TOKEN}@github.com/o/r.git"
     assert "github.com/o/r.git" in url
+
+
+def test_clone_repo_clones_anonymously(monkeypatch):
+    """The clone must never carry the token: git stores the clone URL
+    in .git/config, and the repo's own test suite runs inside that
+    clone next (security pass, WEB-PROTOCOL-AND-AUTH F1)."""
+    seen = {}
+
+    def fake_clone(url, dest, token=""):
+        seen["url"] = url
+        seen["token"] = token
+
+    monkeypatch.setattr(github_pr, "_clone", fake_clone)
+    github_pr.clone_repo("https://github.com/o/r.git", "/tmp/dest")
+    assert seen["url"] == "https://github.com/o/r.git"
+    assert TOKEN not in seen["url"]
+    assert seen["token"] == ""
+
+
+def _free_port() -> int:
+    """A loopback port no one is listening on right now."""
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_clone_repo_leaves_no_credential_in_config(origin, tmp_path):
+    """End to end over loopback git://: a real clone stores the plain
+    URL in .git/config, so nothing the repo's own tests run can read a
+    token from the clone. git daemon serves the smart protocol, which
+    is what the --depth 1 clone needs (dumb HTTP refuses shallow)."""
+    port = _free_port()
+    daemon = subprocess.Popen(
+        ["git", "daemon", f"--port={port}", "--listen=127.0.0.1",
+         f"--base-path={tmp_path}", "--export-all", "--reuseaddr"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        # git daemon binds asynchronously; wait until it accepts.
+        import socket
+        import time
+
+        deadline = time.time() + 10
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", port), 1):
+                    break
+            except OSError:
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.1)
+        url = f"git://127.0.0.1:{port}/origin.git"
+        dest = str(tmp_path / "clone")
+        github_pr.clone_repo(url, dest)
+        config = (Path(dest) / ".git" / "config").read_text()
+        assert TOKEN not in config
+        assert quote(TOKEN, safe="") not in config
+        out = subprocess.run(
+            ["git", "config", "remote.origin.url"],
+            cwd=dest, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        assert out == url
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=10)
 
 
 def test_git_errors_redact_the_token(monkeypatch):
