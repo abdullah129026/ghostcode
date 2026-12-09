@@ -52,6 +52,25 @@ export interface ReportGraph {
   truncated: boolean;
 }
 
+export interface RiskMove {
+  ghost_kind: "file" | "symbol";
+  path: string;
+  name?: string;
+  old_risk: Risk;
+  new_risk: Risk;
+}
+
+export interface ReportDiff {
+  repo: string;
+  old_generated_at: string;
+  new_generated_at: string;
+  new_ghosts: GhostEntry[];
+  resolved_ghosts: GhostEntry[];
+  risk_moves: RiskMove[];
+  annual_burn_usd_delta: number;
+  ghost_loc_delta: number;
+}
+
 export interface Report {
   schema: number;
   generated_at: string;
@@ -61,6 +80,10 @@ export interface Report {
   debt: unknown;
   graph: ReportGraph;
   cost_model: unknown;
+  /** What moved since the previous analysis of this repo, when the
+   * backend had one to compare against. Absent on a first analysis,
+   * null when the previous report could not be compared. */
+  diff?: ReportDiff | null;
 }
 
 export type JobState = "queued" | "running" | "done" | "error";

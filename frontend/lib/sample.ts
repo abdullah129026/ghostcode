@@ -118,6 +118,57 @@ export const sampleReport: Report = {
     params: { cost_per_loc: 0.5 },
     llm_pricing: { model: "groq/llama-3.3-70b-versatile" },
   },
+  // Demo diff, consistent with the ghosts above: one new ghost
+  // (api/deprecated_endpoints.py, $330/yr, 980 LOC), one resolved
+  // (utils/old_mailer.py, $85/yr, 40 LOC), one risk move
+  // (format_invoice LOW to MED). Deltas are new minus resolved:
+  // +$245/yr and +940 LOC.
+  diff: {
+    repo: "old-shop-api",
+    old_generated_at: "2026-10-12T04:00:00Z",
+    new_generated_at: "2026-10-19T04:00:00Z",
+    new_ghosts: [
+      {
+        path: "api/deprecated_endpoints.py",
+        ghost_kind: "file",
+        reason: "no incoming imports and not an entry point",
+        reasons: [
+          "no incoming imports and not an entry point",
+          "entire file is unreferenced, deletes as one unit",
+        ],
+        confidence: 0.9,
+        risk: "LOW",
+        loc: 980,
+        annual_saving_usd: 330,
+      },
+    ],
+    resolved_ghosts: [
+      {
+        path: "utils/old_mailer.py",
+        ghost_kind: "file",
+        reason: "no incoming imports and not an entry point",
+        reasons: [
+          "no incoming imports and not an entry point",
+          "entire file is unreferenced, deletes as one unit",
+        ],
+        confidence: 0.91,
+        risk: "LOW",
+        loc: 40,
+        annual_saving_usd: 85,
+      },
+    ],
+    risk_moves: [
+      {
+        ghost_kind: "symbol",
+        path: "invoices.py",
+        name: "format_invoice",
+        old_risk: "LOW",
+        new_risk: "MED",
+      },
+    ],
+    annual_burn_usd_delta: 245,
+    ghost_loc_delta: 940,
+  },
 };
 
 export function getSampleReport(): Report {

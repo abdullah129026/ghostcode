@@ -2,6 +2,7 @@ import Link from "next/link";
 import type { Report } from "@/lib/api";
 import { int, pct, timeAgo, usd } from "@/lib/format";
 import Stat from "@/components/Stat";
+import DiffView from "@/components/DiffView";
 import ReportTabs from "@/components/ReportTabs";
 import { Button } from "@/components/ui/button";
 
@@ -69,6 +70,8 @@ export default function ReportView({
         Deleting it saves about {usd(s.annual_burn_usd)} a year in CI and
         maintenance.
       </p>
+
+      <DiffView diff={report.diff} />
 
       <div className="mt-8">
         <ReportTabs base={base} active="report" />
