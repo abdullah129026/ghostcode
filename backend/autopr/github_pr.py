@@ -47,9 +47,16 @@ class PrError(Exception):
 
 
 def redact(text: str, token: str) -> str:
+    """Remove the token from text, raw and percent-encoded.
+
+    git echoes the encoded form (authed_clone_url quotes the token),
+    so replacing only the raw token leaves the credential in the
+    error whenever the token holds a URL-special character.
+    """
     if not text or not token:
         return text or ""
-    return text.replace(token, REDACTED)
+    redacted = text.replace(token, REDACTED)
+    return redacted.replace(quote(token, safe=""), REDACTED)
 
 
 def _git(args: list, cwd: str, token: str = "", timeout: int = 180) -> str:

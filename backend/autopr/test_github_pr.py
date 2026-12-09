@@ -316,3 +316,38 @@ def test_redact_empty_inputs():
     assert github_pr.redact("", TOKEN) == ""
     assert github_pr.redact("plain text", "") == "plain text"
     assert github_pr.redact("", "") == ""
+
+
+def test_redact_removes_percent_encoded_token():
+    """git echoes the encoded form (authed_clone_url quotes the token),
+    so redact must catch it too, not just the raw token (security
+    pass, WEB-PROTOCOL-AND-AUTH F2)."""
+    token = "tok/en+ab c"
+    encoded = quote(token, safe="")
+    text = (f"fatal: could not read Password for "
+            f"'http://{encoded}@127.0.0.1:1': terminal prompts disabled")
+    redacted = github_pr.redact(text, token)
+    assert token not in redacted
+    assert encoded not in redacted
+    assert "[redacted]" in redacted
+
+
+def test_git_errors_redact_percent_encoded_token(monkeypatch):
+    token = "tok/en+ab c"
+    encoded = quote(token, safe="")
+
+    def fake_run(*a, **k):
+        return subprocess.CompletedProcess(
+            a[0] if a else [], 1, stdout="",
+            stderr=(f"fatal: could not read Password for "
+                    f"'http://{encoded}@127.0.0.1:1': "
+                    f"terminal prompts disabled\n"),
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(GitError) as exc:
+        github_pr._git(["clone", "x"], cwd="/tmp", token=token)
+    assert exc.value.code == "git_failed"
+    assert token not in exc.value.message
+    assert encoded not in exc.value.message
+    assert "[redacted]" in exc.value.message
