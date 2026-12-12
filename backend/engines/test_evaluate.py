@@ -1,6 +1,13 @@
 """Golden evaluation harness tests (v2 item 4)."""
 
-from engines.evaluate import format_report, load_golden, run_golden, score
+from engines.evaluate import (
+    RESULTS_PATH,
+    format_report,
+    load_golden,
+    run_golden,
+    score,
+    write_results,
+)
 
 
 def test_score_perfect_match():
@@ -64,3 +71,20 @@ def test_golden_run_is_perfect_on_the_pinned_set():
     assert report["totals"]["symbols"]["true_positives"] == 27
     text = format_report(report)
     assert "TOTAL" in text and "precision 1.000" in text
+
+
+def test_checked_in_results_match_a_fresh_run():
+    # The results file is what release notes quote; if the analyzer
+    # or the manifest moved, this fails until --write-results runs.
+    import json
+    with open(RESULTS_PATH, encoding="utf-8") as handle:
+        checked_in = json.load(handle)
+    assert checked_in == run_golden()
+
+
+def test_write_results_round_trips(tmp_path):
+    import json
+    report = run_golden()
+    path = write_results(report, str(tmp_path / "results.json"))
+    with open(path, encoding="utf-8") as handle:
+        assert json.load(handle) == report

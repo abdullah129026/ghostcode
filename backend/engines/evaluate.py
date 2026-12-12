@@ -17,6 +17,7 @@ import os
 from collections import Counter
 
 GOLDEN_PATH = os.path.join(os.path.dirname(__file__), "golden.json")
+RESULTS_PATH = os.path.join(os.path.dirname(__file__), "golden-results.json")
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -111,3 +112,16 @@ def format_report(report):
             f"(tp {t['true_positives']}, fp {t['false_positives']}, "
             f"fn {t['false_negatives']})")
     return "\n".join(lines)
+
+
+def write_results(report, path=RESULTS_PATH):
+    """Write the checked-in results file (updated per release).
+
+    Deterministic on purpose: no timestamp, so a refresh only diffs
+    when the numbers actually move. A test pins the checked-in file
+    to a fresh run, so stale numbers cannot ship quietly.
+    """
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2)
+        handle.write("\n")
+    return path

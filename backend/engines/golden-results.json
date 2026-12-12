@@ -1,0 +1,106 @@
+{
+  "version": 1,
+  "repos": [
+    {
+      "name": "py_app",
+      "files": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "true_positives": 1,
+        "false_positives": [],
+        "false_negatives": []
+      },
+      "symbols": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "true_positives": 3,
+        "false_positives": [],
+        "false_negatives": []
+      }
+    },
+    {
+      "name": "js_app",
+      "files": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "true_positives": 1,
+        "false_positives": [],
+        "false_negatives": []
+      },
+      "symbols": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "true_positives": 3,
+        "false_positives": [],
+        "false_negatives": []
+      }
+    },
+    {
+      "name": "py_receivers",
+      "files": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "true_positives": 0,
+        "false_positives": [],
+        "false_negatives": []
+      },
+      "symbols": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "true_positives": 8,
+        "false_positives": [],
+        "false_negatives": []
+      }
+    },
+    {
+      "name": "js_receivers",
+      "files": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "true_positives": 0,
+        "false_positives": [],
+        "false_negatives": []
+      },
+      "symbols": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "true_positives": 6,
+        "false_positives": [],
+        "false_negatives": []
+      }
+    },
+    {
+      "name": "js_framework",
+      "files": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "true_positives": 0,
+        "false_positives": [],
+        "false_negatives": []
+      },
+      "symbols": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "true_positives": 7,
+        "false_positives": [],
+        "false_negatives": []
+      }
+    }
+  ],
+  "totals": {
+    "files": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": 2,
+      "false_positives": 0,
+      "false_negatives": 0
+    },
+    "symbols": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": 27,
+      "false_positives": 0,
+      "false_negatives": 0
+    }
+  }
+}
