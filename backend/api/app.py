@@ -162,6 +162,7 @@ def create_app() -> FastAPI:
             started_at=job.started_at,
             finished_at=job.finished_at,
             report_url=f"/report/{job.id}" if job.status == "done" else None,
+            phase=job.phase,
             error=job.error,
         )
 

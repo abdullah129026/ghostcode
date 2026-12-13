@@ -125,7 +125,8 @@ def test_report_on_failed_job_carries_job_error(monkeypatch):
         "/analyze", json={"repo_url": "https://github.com/acme/widgets"}
     ).json()["job_id"]
     status = _wait_for(client, job_id, want="error")
-    assert status["error"] == {"code": "clone_failed", "message": "nope"}
+    assert status["error"] == {"code": "clone_failed", "message": "nope",
+                               "phase": None}
     resp = client.get(f"/report/{job_id}")
     assert resp.status_code == 422
     assert resp.json()["error"]["code"] == "clone_failed"

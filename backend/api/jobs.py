@@ -33,10 +33,11 @@ MAX_JOBS = env_int("GHOSTCODE_MAX_JOBS", 100)
 class JobFailed(Exception):
     """A job-settling failure with an API-facing code and message."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, phase: str | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.phase = phase
 
 
 @dataclass
@@ -52,6 +53,10 @@ class Job:
     finished_at: datetime | None = None
     report: dict | None = None
     error: dict | None = None
+    # Pipeline phase last entered: ingest, graph, analyze, deliver
+    # (v2 item 5). A failed job names the phase that failed instead of
+    # settling as a bare error.
+    phase: str | None = None
 
 
 class JobStore:
@@ -130,7 +135,13 @@ def _clone(repo_url: str, dest: str) -> None:
         raise JobFailed("clone_failed", detail[:300] or "git clone failed")
 
 
-def _run_pipeline(root: str, label: str, previous_report=None) -> dict:
+def _run_pipeline(root: str, label: str, previous_report=None,
+                  on_phase=None) -> dict:
+    def enter(phase):
+        if on_phase is not None:
+            on_phase(phase)
+
+    enter("ingest")
     try:
         records = analyze(root)
     except WalkError as exc:
@@ -139,12 +150,15 @@ def _run_pipeline(root: str, label: str, previous_report=None) -> dict:
         raise JobFailed(
             "unreadable_checkout", f"could not read cloned repo: {exc}"
         )
+    enter("graph")
     graph = build_graph(records)
     add_resolved_edges(graph, records, root)
+    enter("analyze")
     try:
         sources = read_sources(root, records)
     except SourceTooLargeError as exc:
         raise JobFailed("repo_too_large", str(exc))
+    enter("deliver")
     return build_report(
         records, graph, sources, repo_label=label,
         previous_report=previous_report,
@@ -164,16 +178,24 @@ def run_job(store: JobStore, job_id: str) -> None:
         # would starve the analysis of file contents); the walk's file caps
         # bound the analysis and the clone timeout bounds the download.
         # Revisit if giant repos show up in practice.
+        job.phase = "ingest"
         with tempfile.TemporaryDirectory(prefix="ghostcode-") as tmp:
             _clone(job.repo_url, tmp)
             previous = store.latest_report(job.repo)
-            job.report = _run_pipeline(tmp, job.repo, previous)
+            job.report = _run_pipeline(
+                tmp, job.repo, previous,
+                on_phase=lambda phase: setattr(job, "phase", phase),
+            )
         job.status = "done"
         store.remember_report(job.repo, job.report)
         log.info("job done job_id=%s repo=%s", job.id, job.repo)
     except JobFailed as exc:
         job.status = "error"
-        job.error = {"code": exc.code, "message": exc.message}
+        job.error = {
+            "code": exc.code,
+            "message": exc.message,
+            "phase": exc.phase or job.phase,
+        }
         log.info(
             "job error job_id=%s repo=%s code=%s", job.id, job.repo, exc.code
         )
@@ -183,6 +205,7 @@ def run_job(store: JobStore, job_id: str) -> None:
         job.error = {
             "code": "analysis_failed",
             "message": "analysis failed unexpectedly",
+            "phase": job.phase,
         }
     finally:
         job.finished_at = datetime.now(timezone.utc)

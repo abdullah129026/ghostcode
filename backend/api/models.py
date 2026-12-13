@@ -28,6 +28,9 @@ class JobAccepted(BaseModel):
 class JobError(BaseModel):
     code: str
     message: str
+    # Pipeline phase that failed (ingest/graph/analyze/deliver) for
+    # analysis jobs; absent on PR jobs, which have no phases.
+    phase: str | None = None
 
 
 class JobStatus(BaseModel):
@@ -38,6 +41,7 @@ class JobStatus(BaseModel):
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
     report_url: Optional[str] = None
+    phase: str | None = None
     error: Optional[JobError] = None
 
 

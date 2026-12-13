@@ -95,7 +95,8 @@ def test_clone_failure_settles_as_job_error(monkeypatch):
     job = store.create("https://github.com/acme/widgets.git")
     run_job(store, job.id)
     assert job.status == "error"
-    assert job.error == {"code": "clone_failed", "message": "nope"}
+    assert job.error == {"code": "clone_failed", "message": "nope",
+                         "phase": "ingest"}
     assert job.finished_at is not None
 
 
@@ -200,3 +201,43 @@ def test_pipeline_unexpected_error_settles_as_analysis_failed(monkeypatch):
     assert job.error["message"] == "analysis failed unexpectedly"
     assert "boom" not in job.error["message"]
     assert job.finished_at is not None
+
+
+def test_failed_job_names_the_phase_that_failed(monkeypatch):
+    """V2 item 5: a failed job records which pipeline phase failed
+    (ingest, graph, analyze, deliver), on the job and in its error."""
+    record = {}
+    _fake_clone_from_fixture(monkeypatch, record)
+    monkeypatch.setattr(
+        jobs, "build_graph", mock.Mock(side_effect=RuntimeError("boom"))
+    )
+    store = JobStore()
+    job = store.create("https://github.com/acme/widgets.git")
+    run_job(store, job.id)
+    assert job.status == "error"
+    assert job.phase == "graph"
+    assert job.error["phase"] == "graph"
+
+
+def test_clone_failure_is_an_ingest_phase_failure(monkeypatch):
+    def boom(repo_url, dest):
+        raise JobFailed("clone_failed", "nope")
+
+    monkeypatch.setattr(jobs, "_clone", boom)
+    store = JobStore()
+    job = store.create("https://github.com/acme/widgets.git")
+    run_job(store, job.id)
+    assert job.phase == "ingest"
+    assert job.error == {
+        "code": "clone_failed", "message": "nope", "phase": "ingest",
+    }
+
+
+def test_successful_job_ends_in_deliver_phase(monkeypatch):
+    record = {}
+    _fake_clone_from_fixture(monkeypatch, record)
+    store = JobStore()
+    job = store.create("https://github.com/acme/widgets.git")
+    run_job(store, job.id)
+    assert job.status == "done"
+    assert job.phase == "deliver"

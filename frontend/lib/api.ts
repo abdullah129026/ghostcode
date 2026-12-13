@@ -96,7 +96,8 @@ export interface JobStatus {
   started_at: string | null;
   finished_at: string | null;
   report_url: string | null;
-  error: { code: string; message: string } | null;
+  phase: string | null;
+  error: { code: string; message: string; phase?: string | null } | null;
 }
 
 export interface ApiError {
