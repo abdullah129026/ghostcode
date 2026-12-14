@@ -1,5 +1,18 @@
 // Money and number formatting: tabular numerals, no invented precision.
 
+export function escapeHtml(value: string): string {
+  // Paths come from analyzed repos, so they are attacker-controlled.
+  // force-graph renders tooltip labels with innerHTML, bypassing React
+  // escaping; a file named like markup must stay plain text there.
+  return value.replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[c] as string);
+}
+
 export function csvCell(value: string): string {
   // Spreadsheet formula injection: a cell starting with =, +, -, or @
   // (even after leading spaces) runs as a formula when the CSV is opened.

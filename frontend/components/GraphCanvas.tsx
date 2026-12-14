@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import ForceGraph2D from "react-force-graph-2d";
 import type { GraphNode, ReportGraph } from "@/lib/api";
+import { escapeHtml } from "@/lib/format";
 
 // Canvas colors come from the design tokens, never hardcoded hex: the
 // graph re-reads them when the theme class flips, so ghost nodes stay
@@ -98,7 +99,7 @@ export default function GraphCanvas({
           n.ghost ? colors.ghost : ghostOnly ? colors.healthyDim : colors.healthy
         }
         nodeVal={(n: FGNode) => 2 + Math.sqrt(n.loc) / 6}
-        nodeLabel={(n: FGNode) => `${n.path} (${n.loc} LOC)`}
+        nodeLabel={(n: FGNode) => `${escapeHtml(n.path)} (${n.loc} LOC)`}
         nodeCanvasObjectMode={() => "after"}
         nodeCanvasObject={(n: FGNode, ctx: CanvasRenderingContext2D) => {
           if (hover !== n.id && !n.ghost) return;
