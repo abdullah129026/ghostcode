@@ -15,6 +15,7 @@ from .extract import extract_file
 from .ghosts import detect_ghosts
 from .graph import add_resolved_edges, build_graph, graph_json
 from .walk import walk_repo, WalkError
+from .workspaces import detect_workspaces
 from . import schema
 
 from engines import SourceTooLargeError, read_sources
@@ -76,7 +77,8 @@ def main(argv=None):
                 return 2
         payload = build_report(records, graph, sources,
                                repo_label=args.repo,
-                               previous_report=previous)
+                               previous_report=previous,
+                               workspaces=detect_workspaces(args.repo))
     elif args.ghosts:
         graph = build_graph(records)
         add_resolved_edges(graph, records, args.repo)

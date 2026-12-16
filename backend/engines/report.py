@@ -53,7 +53,7 @@ def _export_graph(graph, records, ghost_paths):
 
 
 def build_report(records, graph, sources, repo_label="local",
-                 previous_report=None):
+                 previous_report=None, workspaces=None):
     """Assemble the full analysis report from pipeline outputs.
 
     previous_report, when given, is the last report for the same repo:
@@ -61,6 +61,12 @@ def build_report(records, graph, sources, repo_label="local",
     (see engines/diff.py). A previous report with a different schema
     or repo is not comparable; the diff is then None instead of failing
     the fresh analysis. With no previous report there is no "diff" key.
+
+    workspaces is the detected package list for a monorepo checkout
+    (ingest.workspaces.detect_workspaces, v2 item 6 slice 1); the
+    report always carries it, empty for a plain single-root repo.
+    Detection only for now: resolution still treats the repo as one
+    root, so no ghost verdict depends on this list yet.
     """
     ghosts = detect_ghosts(records, graph)
     scored = deadcode.score_ghosts(ghosts, records, sources)
@@ -88,6 +94,7 @@ def build_report(records, graph, sources, repo_label="local",
             },
         },
         "ghosts": enriched,
+        "workspaces": list(workspaces or []),
         "debt": debt_report,
         "graph": _export_graph(graph, records, ghost_paths),
         "cost_model": {

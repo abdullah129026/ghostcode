@@ -21,6 +21,7 @@ from engines.report import build_report
 from ingest.cli import analyze
 from ingest.graph import add_resolved_edges, build_graph
 from ingest.walk import WalkError
+from ingest.workspaces import detect_workspaces
 
 from .security import env_int, repo_label
 
@@ -162,6 +163,7 @@ def _run_pipeline(root: str, label: str, previous_report=None,
     return build_report(
         records, graph, sources, repo_label=label,
         previous_report=previous_report,
+        workspaces=detect_workspaces(root),
     )
 
 

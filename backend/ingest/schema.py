@@ -31,6 +31,17 @@ def file_record(path, language, loc, imports, defs, exports, calls,
     }
 
 
+def workspace_record(name, path):
+    return {
+        # package.json "name", or None when malformed or nameless.
+        "name": name,
+        # Repo-relative package root, e.g. "packages/core". Recorded by
+        # workspace detection (GhostCode v2 item 6, slice 1); import
+        # resolution per package root is the next slice.
+        "path": path,
+    }
+
+
 def import_record(module, names=(), alias=None, lineno=None, kind="import"):
     return {
         "module": module,

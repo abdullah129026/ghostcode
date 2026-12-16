@@ -9,6 +9,8 @@ __version__ = "0.1.0"
 
 from .extract import extract_file, detect_language
 from .walk import walk_repo
+from .workspaces import detect_workspaces
 from .schema import SCHEMA_VERSION
 
-__all__ = ["extract_file", "detect_language", "walk_repo", "SCHEMA_VERSION"]
+__all__ = ["extract_file", "detect_language", "walk_repo",
+           "detect_workspaces", "SCHEMA_VERSION"]
