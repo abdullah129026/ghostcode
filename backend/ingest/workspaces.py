@@ -1,9 +1,9 @@
 """Workspace (monorepo) detection: which packages live in a checkout.
 
-GhostCode v2 item 6, slice 1: detection only. Import resolution still
-treats the repo as one root; the next slice resolves per package using
-the roots recorded here. The report carries the list so the layout is
-visible before resolution changes behavior.
+GhostCode v2 item 6: detection (slice 1) plus the name-to-package map
+resolution uses (slice 2), so a bare import of a workspace package by
+name resolves inside that package instead of staying external. The
+report carries the detected list so the layout is visible.
 
 Two layouts are read:
 - a root package.json "workspaces" field, array form or
@@ -130,3 +130,57 @@ def detect_workspaces(root):
             rel.replace(os.sep, "/"),
         ))
     return records
+
+
+def _entry_candidates(data):
+    """Entry paths a package.json declares, best first, repo-safe.
+
+    exports["."] (string, or the import/module/default/require
+    condition), then main, then module. Absolute paths and paths that
+    escape the package are dropped: a hostile package.json must not
+    point resolution outside its own tree.
+    """
+    raw = []
+    exports = data.get("exports") if data else None
+    if isinstance(exports, dict):
+        dot = exports.get(".")
+        if isinstance(dot, str):
+            raw.append(dot)
+        elif isinstance(dot, dict):
+            for key in ("import", "module", "default", "require"):
+                if isinstance(dot.get(key), str):
+                    raw.append(dot[key])
+                    break
+    elif isinstance(exports, str):
+        raw.append(exports)
+    for key in ("main", "module"):
+        if data and isinstance(data.get(key), str):
+            raw.append(data[key])
+    out = []
+    for entry in raw:
+        rel = os.path.normpath(entry)
+        if os.path.isabs(rel) or rel == ".." or rel.startswith(".." + os.sep):
+            continue
+        rel = rel.replace(os.sep, "/")
+        if rel not in out:
+            out.append(rel)
+    return out
+
+
+def workspace_map(root):
+    """{package name: [{"path": ..., "entry": [...]}, ...]} for resolution.
+
+    Only named packages can be imported by name. Duplicate names keep
+    every candidate: ambiguous resolution keeps nodes live, per the
+    resolver's rule of thumb.
+    """
+    out = {}
+    for record in detect_workspaces(root):
+        if not record["name"]:
+            continue
+        data = _read_package_json(os.path.join(root, record["path"]))
+        out.setdefault(record["name"], []).append({
+            "path": record["path"],
+            "entry": _entry_candidates(data),
+        })
+    return out

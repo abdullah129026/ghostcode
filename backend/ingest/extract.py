@@ -428,6 +428,9 @@ def _extract_js(root):
             exports.extend(names)
             if default is not None:
                 default_export = default
+            reexport = _js_reexport(node)
+            if reexport is not None:
+                imports.append(reexport)
         elif node.type == "call_expression":
             record = _js_call(node, ancestors)
             if record is not None:
@@ -491,6 +494,35 @@ def _js_import(node):
     if default:
         record["default"] = default
     return record
+
+
+def _js_reexport(node):
+    """`export { a, b as c } from "./m"` / `export * from "./m"` record.
+
+    A barrel re-export is a dependency on the source module, recorded
+    as an import of kind "reexport" so resolution can chase the
+    exported name back to its definition. Names carry the original
+    name plus the exported alias; `export *` carries none, meaning
+    every name. A plain `export { a }` with no source returns None.
+    """
+    source = next((c for c in node.children if c.type == "string"), None)
+    if source is None:
+        return None
+    names = []
+    clause = next((c for c in node.children
+                   if c.type == "export_clause"), None)
+    if clause is not None:
+        for spec in clause.children:
+            if spec.type != "export_specifier":
+                continue
+            name = spec.child_by_field_name("name")
+            alias = spec.child_by_field_name("alias")
+            names.append({
+                "name": _text(name) if name is not None else "",
+                "alias": _text(alias) if alias is not None else None,
+            })
+    return schema.import_record(_text(source).strip("\"'`"), names=names,
+                                lineno=_lineno(node), kind="reexport")
 
 
 def _js_var_function(node):

@@ -126,8 +126,13 @@ Documented, not hidden:
   `js_framework` fixture repo (React class components plus a custom
   next.config, zero framework false positives in its exact ghost
   set).
-- Test fixtures with their own import roots nested inside the repo.
-  Monorepo-aware analysis is explicitly out of scope for v1.
+- Monorepo layouts resolve per package since v2 item 6: workspace
+  packages are detected from the root package.json (or multiple
+  top-level packages), a bare import of a package by name
+  (`@acme/core`, subpaths included) lands on that package's source
+  entry, and barrel re-exports (`export { x } from ...`,
+  `export * from ...`) chase to the definition. Still open: exports
+  subpath patterns and tsconfig path aliases beyond the `@/` default.
 
 ## The takeaway
 

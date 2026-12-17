@@ -12,6 +12,8 @@ trust in the whole report.
 import os
 import re
 
+from .workspaces import workspace_map
+
 _JS_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
 
 
@@ -42,7 +44,8 @@ def _source_roots(records):
     return sorted(roots)
 
 
-def resolve_module(root, from_path, language, specifier, source_roots=()):
+def resolve_module(root, from_path, language, specifier, source_roots=(),
+                   workspaces=None):
     """Repo-relative paths a module specifier could point at (maybe none).
 
     Unresolvable specifiers (stdlib, node_modules, typos) return [] and
@@ -52,7 +55,7 @@ def resolve_module(root, from_path, language, specifier, source_roots=()):
         return []
     if language == "python":
         return _resolve_python(root, from_path, specifier, source_roots)
-    return _resolve_js(root, from_path, specifier)
+    return _resolve_js(root, from_path, specifier, workspaces)
 
 
 def _resolve_python(root, from_path, specifier, source_roots):
@@ -79,13 +82,66 @@ def _resolve_python(root, from_path, specifier, source_roots):
     return found
 
 
-def _resolve_js(root, from_path, specifier):
+def _resolve_js(root, from_path, specifier, workspaces=None):
     if specifier.startswith("@/"):
         return _resolve_at_alias(root, from_path, specifier[2:])
     if not specifier.startswith("."):
-        return []  # bare specifier: node_modules or a builtin, external
+        # Bare specifier: a workspace package imported by name resolves
+        # inside that package; anything else is node_modules or a
+        # builtin and stays external.
+        return _resolve_workspace(root, specifier, workspaces)
     base = _norm(os.path.join(os.path.dirname(from_path), specifier))
     return _probe_js_base(root, base)
+
+
+def _resolve_workspace(root, specifier, workspaces=None):
+    """Files a bare workspace-package specifier points at (maybe none).
+
+    `@acme/core` lands on the package entry: the package.json entry
+    when it names a source file, else src/index, else index. An entry
+    under dist/ or build/ is a build output analysis cannot see, so
+    the source index wins over it. `@acme/core/src/util` probes the
+    subpath inside the package.
+    # ponytail: exports subpath patterns ("./features/*") are not read;
+    # the filesystem probe covers literal subpaths. Parse exports keys
+    # if a repo ever needs pattern subpaths.
+    """
+    parts = specifier.split("/")
+    if specifier.startswith("@"):
+        if len(parts) < 2:
+            return []
+        name, sub = "/".join(parts[:2]), "/".join(parts[2:])
+    else:
+        name, sub = parts[0], "/".join(parts[1:])
+    packages = (workspace_map(root) if workspaces is None
+                else workspaces).get(name, [])
+    found = []
+    for package in packages:
+        if sub:
+            hits = _probe_js_base(root, _norm(os.path.join(package["path"],
+                                                           sub)))
+        else:
+            hits = _workspace_entry(root, package)
+        for hit in hits:
+            if hit not in found:
+                found.append(hit)
+    return found
+
+
+def _workspace_entry(root, package):
+    entries = package["entry"]
+    source = [e for e in entries
+              if not any(part in ("dist", "build") for part in e.split("/"))]
+    built = [e for e in entries if e not in source]
+    candidates = ([os.path.join(package["path"], e) for e in source]
+                  + [os.path.join(package["path"], "src", "index"),
+                     os.path.join(package["path"], "index")]
+                  + [os.path.join(package["path"], e) for e in built])
+    for candidate in candidates:
+        hits = _probe_js_base(root, _norm(candidate))
+        if hits:
+            return hits
+    return []
 
 
 def _probe_js_base(root, base):
@@ -128,11 +184,12 @@ def import_edges(root, records):
     """(src_path, dst_path, kind) file -> file edges for resolved imports."""
     edges, seen = [], set()
     source_roots = _source_roots(records)
+    workspaces = workspace_map(root)
     for record in records:
         for imp in record["imports"]:
             targets = resolve_module(root, record["path"],
                                      record["language"], imp["module"],
-                                     source_roots)
+                                     source_roots, workspaces)
             for target in targets:
                 _add_file_edge(edges, seen, record["path"], target, imp["kind"])
                 if record["language"] == "python":
@@ -201,7 +258,8 @@ def _records_by_path(records):
     return {r["path"]: r for r in records}
 
 
-def _resolve_name(root, by_path, path, name, seen, source_roots=()):
+def _resolve_name(root, by_path, path, name, seen, source_roots=(),
+                  workspaces=None):
     """Chase a name to (path, kind, name), following barrel re-exports.
 
     `from pkg import api` where `pkg/__init__.py` does `from .core import
@@ -217,14 +275,24 @@ def _resolve_name(root, by_path, path, name, seen, source_roots=()):
         if d["name"] == name:
             return (path, d["kind"], name)
     for imp in record["imports"]:
-        if imp["kind"] not in ("from", "require"):
+        if imp["kind"] not in ("from", "require", "reexport"):
             continue
-        if name not in {n["name"] for n in imp.get("names", [])}:
+        # A re-export binds the exported name (alias) to the original
+        # name in the source module; `export * from` binds every name.
+        chase = None
+        for n in imp.get("names", []):
+            if imp["kind"] == "reexport":
+                if (n.get("alias") or n["name"]) == name:
+                    chase = n["name"]
+            elif n["name"] == name:
+                chase = name
+        if chase is None and not (imp["kind"] == "reexport"
+                                  and not imp.get("names")):
             continue
         for target in resolve_module(root, path, record["language"],
-                                     imp["module"], source_roots):
-            hit = _resolve_name(root, by_path, target, name, seen,
-                                source_roots)
+                                     imp["module"], source_roots, workspaces):
+            hit = _resolve_name(root, by_path, target, chase or name, seen,
+                                source_roots, workspaces)
             if hit is not None:
                 return hit
     return None
@@ -242,7 +310,7 @@ def _resolve_default(root, by_path, target):
             if d["name"] == name]
 
 
-def _import_bindings(root, record, source_roots=()):
+def _import_bindings(root, record, source_roots=(), workspaces=None):
     """Local names bound by imports: (named, default, namespace) maps.
 
     named:     local -> (target_path, exported_name), e.g. `from m import f`
@@ -251,9 +319,11 @@ def _import_bindings(root, record, source_roots=()):
     """
     named, default, namespace = {}, {}, {}
     for imp in record["imports"]:
+        if imp["kind"] == "reexport":
+            continue  # re-exported names are not local bindings
         targets = resolve_module(root, record["path"],
                                  record["language"], imp["module"],
-                                 source_roots)
+                                 source_roots, workspaces)
         if not targets:
             continue
         target = targets[0]
@@ -286,9 +356,10 @@ def call_edges(root, records):
     edges, seen = [], set()
     by_path = _records_by_path(records)
     source_roots = _source_roots(records)
+    workspaces = workspace_map(root)
     for record in records:
         named, default, namespace = _import_bindings(root, record,
-                                                     source_roots)
+                                                     source_roots, workspaces)
         local_defs = {}
         for d in record["defs"]:
             local_defs.setdefault(d["name"], []).append(d["kind"])
@@ -298,7 +369,7 @@ def call_edges(root, records):
                 continue
             hits = _resolve_call(root, by_path, record, named, default,
                                  namespace, local_defs, name, receiver,
-                                 source_roots)
+                                 source_roots, workspaces)
             for hit in hits:
                 key = (record["path"],) + hit + ("call",)
                 if key not in seen:
@@ -307,7 +378,7 @@ def call_edges(root, records):
             for arg in call.get("args", ()):
                 for hit in _resolve_arg(root, by_path, record, named,
                                         default, namespace, local_defs, arg,
-                                        source_roots):
+                                        source_roots, workspaces):
                     key = (record["path"],) + hit + ("uses",)
                     if key not in seen:
                         seen.add(key)
@@ -316,7 +387,7 @@ def call_edges(root, records):
 
 
 def _resolve_arg(root, by_path, record, named, default, namespace,
-                 local_defs, arg, source_roots):
+                 local_defs, arg, source_roots, workspaces=None):
     """A name referenced in argument position is used: resolve it like a
     call target and return the hit, so callbacks and dependency-injected
     functions never look dead."""
@@ -326,7 +397,7 @@ def _resolve_arg(root, by_path, record, named, default, namespace,
         if arg in named:
             target, exported = named[arg]
             hit = _resolve_name(root, by_path, target, exported, set(),
-                                source_roots)
+                                source_roots, workspaces)
             return [hit] if hit else []
         if arg in default:
             return _resolve_default(root, by_path, default[arg])
@@ -340,19 +411,20 @@ def _resolve_arg(root, by_path, record, named, default, namespace,
     if target is None:
         return []
     hit = _resolve_name(root, by_path, target, attr.partition(".")[0],
-                        set(), source_roots)
+                        set(), source_roots, workspaces)
     return [hit] if hit else []
 
 
 def _resolve_call(root, by_path, record, named, default, namespace,
-                  local_defs, name, receiver, source_roots=()):
+                  local_defs, name, receiver, source_roots=(),
+                  workspaces=None):
     if receiver is None:
         if name in local_defs:
             return [(record["path"], kind, name) for kind in local_defs[name]]
         if name in named:
             target, exported = named[name]
             hit = _resolve_name(root, by_path, target, exported, set(),
-                                source_roots)
+                                source_roots, workspaces)
             return [hit] if hit else []
         if name in default:
             return _resolve_default(root, by_path, default[name])
@@ -366,18 +438,19 @@ def _resolve_call(root, by_path, record, named, default, namespace,
         return [(record["path"], "method", name)]
     base = receiver.split(".")[0]
     hits = _resolve_annotated_receiver(root, by_path, record, named,
-                                       namespace, base, name, source_roots)
+                                       namespace, base, name, source_roots,
+                                       workspaces)
     if hits:
         return hits
     if base in namespace:
         hit = _resolve_name(root, by_path, namespace[base], name, set(),
-                            source_roots)
+                            source_roots, workspaces)
         return [hit] if hit else []
     if base in named:
         # `from m import obj` then `obj.method()`: obj names a module here
         # often enough (from pkg import submodule) to be worth the chase
         hit = _resolve_name(root, by_path, named[base][0], name, set(),
-                            source_roots)
+                            source_roots, workspaces)
         return [hit] if hit else []
     return []
 
@@ -400,7 +473,7 @@ def _method_in_class(by_path, path, class_name, method_name):
 
 
 def _resolve_annotated_receiver(root, by_path, record, named, namespace,
-                                base, name, source_roots):
+                                base, name, source_roots, workspaces=None):
     """Method hits for a call on an annotated receiver: `store.create()`
     where `store` is annotated as Store.
 
@@ -413,14 +486,14 @@ def _resolve_annotated_receiver(root, by_path, record, named, namespace,
     for type_text in record.get("receiver_types", {}).get(base, ()):
         for hit in _resolve_type_to_method(root, by_path, record, named,
                                            namespace, type_text, name,
-                                           source_roots):
+                                           source_roots, workspaces):
             if hit not in hits:
                 hits.append(hit)
     return hits
 
 
 def _resolve_type_to_method(root, by_path, record, named, namespace,
-                            type_text, name, source_roots):
+                            type_text, name, source_roots, workspaces=None):
     """Method hits for one annotation text, or [] when it names no class
     with the called method."""
     match = _QUALIFIED_TYPE.fullmatch(type_text.strip())
@@ -440,14 +513,14 @@ def _resolve_type_to_method(root, by_path, record, named, namespace,
     # Store; the first that names a class with the method wins.
     for ident in _TYPE_IDENT.findall(type_text):
         hit = _class_method_hit(root, by_path, record, named, ident, name,
-                                source_roots)
+                                source_roots, workspaces)
         if hit is not None:
             return [hit]
     return []
 
 
 def _class_method_hit(root, by_path, record, named, class_name, name,
-                      source_roots):
+                      source_roots, workspaces=None):
     """(path, "method", name) for a method of the named class, or None.
 
     The class may be defined in the calling file or imported by name
@@ -460,7 +533,7 @@ def _class_method_hit(root, by_path, record, named, class_name, name,
     if class_name in named:
         target, exported = named[class_name]
         resolved = _resolve_name(root, by_path, target, exported, set(),
-                                 source_roots)
+                                 source_roots, workspaces)
         if resolved is not None:
             return _method_in_class(by_path, resolved[0], class_name, name)
     return None
@@ -476,12 +549,13 @@ def use_edges(root, records):
     edges, seen = [], set()
     by_path = _records_by_path(records)
     source_roots = _source_roots(records)
+    workspaces = workspace_map(root)
     for record in records:
         named, default, _namespace = _import_bindings(root, record,
-                                                      source_roots)
+                                                      source_roots, workspaces)
         for _local, (target, exported) in named.items():
             hit = _resolve_name(root, by_path, target, exported, set(),
-                                source_roots)
+                                source_roots, workspaces)
             if hit:
                 _add_sym_edge(edges, seen, record["path"], hit, "uses")
         for _local, target in default.items():
@@ -495,7 +569,7 @@ def use_edges(root, records):
             # looks dead.
             targets = resolve_module(root, record["path"],
                                      record["language"], imp["module"],
-                                     source_roots)
+                                     source_roots, workspaces)
             for target in targets:
                 for hit in _resolve_default(root, by_path, target):
                     _add_sym_edge(edges, seen, record["path"], hit, "uses")

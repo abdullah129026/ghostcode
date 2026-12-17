@@ -1182,3 +1182,88 @@ def test_factory_assignment_receiver_leaves_method_ghost(tmp_path):
     sym_ghosts = {(_norm_path(s["path"]), s["name"])
                   for s in report["symbols"]}
     assert ("store.py", "create") in sym_ghosts
+
+
+def _write_pkg(root, rel, data, files=()):
+    import json
+    path = root / rel
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "package.json").write_text(json.dumps(data))
+    for name, text in files:
+        target = path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+
+
+def test_resolve_js_workspace_package_by_name(tmp_path):
+    _write_pkg(tmp_path, ".", {"name": "root",
+                               "workspaces": ["packages/*", "apps/*"]})
+    # main points at a build output that is not in the checkout; the
+    # source entry under src/ is what analysis can actually see.
+    _write_pkg(tmp_path, "packages/core",
+               {"name": "@acme/core", "main": "dist/index.js"},
+               [("src/index.ts", "export { greet } from './greet';\n"),
+                ("src/greet.ts", "export function greet() {}\n"),
+                ("src/util.ts", "export function util() {}\n")])
+    _write_pkg(tmp_path, "apps/web", {"name": "web"},
+               [("src/main.ts", "")])
+    root = str(tmp_path)
+    assert resolve_module(root, "apps/web/src/main.ts", "javascript",
+                          "@acme/core") == ["packages/core/src/index.ts"]
+    assert resolve_module(root, "apps/web/src/main.ts", "javascript",
+                          "@acme/core/src/util") == ["packages/core/src/util.ts"]
+    assert resolve_module(root, "apps/web/src/main.ts", "javascript",
+                          "react") == []  # not a workspace package: external
+    assert resolve_module(root, "apps/web/src/main.ts", "javascript",
+                          "@acme/nope") == []
+
+
+def test_resolve_js_workspace_entry_from_package_json(tmp_path):
+    _write_pkg(tmp_path, ".", {"name": "root", "workspaces": ["libs/*"]})
+    _write_pkg(tmp_path, "libs/api",
+               {"name": "api", "exports": {".": {"import": "./src/main.ts"}}},
+               [("src/main.ts", ""), ("src/index.ts", "")])
+    root = str(tmp_path)
+    assert resolve_module(root, "main.ts", "javascript",
+                          "api") == ["libs/api/src/main.ts"]
+
+
+def test_workspace_import_keeps_cross_package_symbol_live(tmp_path):
+    _write_pkg(tmp_path, ".", {"name": "root",
+                               "workspaces": ["packages/*", "apps/*"]})
+    _write_pkg(tmp_path, "packages/core",
+               {"name": "@acme/core", "main": "dist/index.js"},
+               [("src/index.ts", "export { greet } from './greet';\n"),
+                ("src/greet.ts",
+                 "export function greet() { return 1; }\n"
+                 "export function unused() { return 2; }\n")])
+    _write_pkg(tmp_path, "apps/web", {"name": "web"},
+               [("src/main.ts",
+                 "import { greet } from '@acme/core';\n"
+                 "export function main() { return greet(); }\n")])
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    ghosts = detect_ghosts(records, graph)
+    assert ("apps/web/src/main.ts", "packages/core/src/greet.ts",
+            "function", "greet", "call") in call_edges(root, records)
+    ghost_names = {g["name"] for g in ghosts["symbols"]}
+    assert "greet" not in ghost_names
+    assert "unused" in ghost_names  # control: still flagged
+
+
+def test_reexport_alias_and_star_chase_to_definition(tmp_path):
+    (tmp_path / "lib.js").write_text(
+        "export function greet() {}\nexport function wave() {}\n")
+    (tmp_path / "barrel.js").write_text(
+        "export { greet as hello } from './lib.js';\n"
+        "export * from './lib.js';\n")
+    (tmp_path / "main.js").write_text(
+        "import { hello, wave } from './barrel.js';\n"
+        "export function main() { hello(); wave(); }\n")
+    root = str(tmp_path)
+    records = analyze(root)
+    edges = call_edges(root, records)
+    assert ("main.js", "lib.js", "function", "greet", "call") in edges
+    assert ("main.js", "lib.js", "function", "wave", "call") in edges
