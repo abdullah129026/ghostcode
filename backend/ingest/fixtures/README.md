@@ -1,6 +1,6 @@
 # Ghost fixtures
 
-Two tiny apps with KNOWN ghost sets. `test_graph.py` asserts the exact
+Tiny fixture repos with KNOWN ghost sets. `test_graph.py` asserts the exact
 sets end to end (`analyze` -> `build_graph` -> `add_resolved_edges` ->
 `detect_ghosts`). If you change resolution or entry rules, these tests
 tell you what moved. A false positive here is the most embarrassing
@@ -118,3 +118,30 @@ symbols = {`components.tsx::Custom`, `components.tsx::Renderer`,
 `components.tsx::helper`, `components.tsx::render` (x2, one per
 non-component class), `lib/router.js::rewrites`,
 `next.config.js::helper`}.
+
+## Rules pinned by js_monorepo
+
+A two-package monorepo (v2 item 6): root `package.json` declares
+`workspaces: ["packages/*", "apps/*"]`, `apps/web` imports
+`packages/core` (`@acme/core`) by package name, and
+`apps/web/src/main.ts` is an entry point because it defines nothing
+and only calls.
+
+- `import { greet } from "@acme/core"`: core's `package.json` main
+  points at `dist/index.js`, a build output not in the checkout, so
+  resolution lands on `packages/core/src/index.ts` and chases the
+  barrel re-export (`export { greet } from "./greet"`) to the
+  definition. `greet` is live, no cross-package false ghost.
+- `import { util } from "@acme/core/src/util"`: the subpath probes
+  inside the package, so `util` is live even though the barrel does
+  not re-export it.
+- `import { render } from "./render"`: the relative import inside
+  the web package resolves as usual, so `render` is live.
+- Controls: `unused` in `packages/core/src/greet.ts` and `unused`
+  in `apps/web/src/render.ts` are exported but never imported, so
+  both stay ghosts. Resolving a package by name must not make the
+  whole package live.
+
+Expected: files = {};
+symbols = {`apps/web/src/render.ts::unused`,
+`packages/core/src/greet.ts::unused`}.

@@ -63,12 +63,13 @@ def test_golden_manifest_covers_every_fixture_repo():
 def test_golden_run_is_perfect_on_the_pinned_set():
     report = run_golden()
     assert [r["name"] for r in report["repos"]] == [
-        "py_app", "js_app", "py_receivers", "js_receivers", "js_framework"]
+        "py_app", "js_app", "py_receivers", "js_receivers", "js_framework",
+        "js_monorepo"]
     for level in ("files", "symbols"):
         assert report["totals"][level]["precision"] == 1.0
         assert report["totals"][level]["recall"] == 1.0
     assert report["totals"]["files"]["true_positives"] == 2
-    assert report["totals"]["symbols"]["true_positives"] == 27
+    assert report["totals"]["symbols"]["true_positives"] == 29
     text = format_report(report)
     assert "TOTAL" in text and "precision 1.000" in text
 

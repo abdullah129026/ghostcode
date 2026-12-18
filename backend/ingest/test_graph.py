@@ -128,6 +128,28 @@ def test_js_framework_fixture_exact_ghost_set():
     assert len(renders) == 2
 
 
+def test_js_monorepo_fixture_exact_ghost_set():
+    """Monorepo workspaces (v2 item 6): a two-package fixture repo
+    (apps/web importing packages/core) pinned end to end.
+
+    Live (resolved inside each package, so not ghosts): greet via
+    the @acme/core barrel re-export (package.json main points at a
+    dist build, so resolution lands on src/index.ts), util via the
+    @acme/core/src/util subpath, render via the relative import
+    inside the web package. Ghosts: the two `unused` controls, one
+    per package; resolving a package by name must not make the
+    whole package live. No file ghosts and no cross-package false
+    ghosts: main.ts is an entry (defines nothing, only calls) and
+    every other file is imported.
+    """
+    report = _fixture_ghosts("js_monorepo")
+    assert report["schema"] == schema.SCHEMA_VERSION
+    assert report["files"] == []
+    got = {(_norm_path(s["path"]), s["name"]) for s in report["symbols"]}
+    assert got == {("apps/web/src/render.ts", "unused"),
+                   ("packages/core/src/greet.ts", "unused")}
+
+
 def test_resolve_python_absolute_and_relative(tmp_path):
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "__init__.py").write_text("")

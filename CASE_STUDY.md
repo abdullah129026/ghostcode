@@ -77,8 +77,9 @@ savings.
 ## Measured accuracy (golden repos)
 
 The dogfood story above is one run. Since v2 item 4 the accuracy
-claim is a rerunnable number instead: five pinned fixture repos
-(`py_app`, `js_app`, `py_receivers`, `js_receivers`, `js_framework`)
+claim is a rerunnable number instead: six pinned fixture repos
+(`py_app`, `js_app`, `py_receivers`, `js_receivers`, `js_framework`,
+`js_monorepo`)
 with hand-verified ghost sets in `backend/engines/golden.json`, scored
 by one command (`python run_golden_eval.py` from `backend/`), with the
 result checked in at `backend/engines/golden-results.json` and pinned
@@ -86,7 +87,7 @@ by a test so stale numbers cannot ship quietly.
 
 Current checked-in result (manifest v1): file-level precision 1.000
 and recall 1.000 (2 true positives, 0 false positives, 0 false
-negatives), symbol-level precision 1.000 and recall 1.000 (27 true
+negatives), symbol-level precision 1.000 and recall 1.000 (29 true
 positives, 0 false positives, 0 false negatives).
 
 Honest caveat: these are GhostCode's own fixture repos, the ones the
@@ -131,8 +132,12 @@ Documented, not hidden:
   top-level packages), a bare import of a package by name
   (`@acme/core`, subpaths included) lands on that package's source
   entry, and barrel re-exports (`export { x } from ...`,
-  `export * from ...`) chase to the definition. Still open: exports
-  subpath patterns and tsconfig path aliases beyond the `@/` default.
+  `export * from ...`) chase to the definition. Pinned end to end
+  by the `js_monorepo` fixture repo (two packages, cross-package
+  imports by name and subpath, zero cross-package false ghosts,
+  unused exports in each package still flagged). Still open:
+  exports subpath patterns and tsconfig path aliases beyond the
+  `@/` default.
 
 ## The takeaway
 
