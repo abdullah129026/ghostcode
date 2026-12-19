@@ -3,6 +3,7 @@ import type { Report } from "@/lib/api";
 import { int, pct, timeAgo, usd } from "@/lib/format";
 import Stat from "@/components/Stat";
 import DiffView from "@/components/DiffView";
+import RiskBreakdown from "@/components/RiskBreakdown";
 import ReportTabs from "@/components/ReportTabs";
 import { Button } from "@/components/ui/button";
 
@@ -70,6 +71,8 @@ export default function ReportView({
         Deleting it saves about {usd(s.annual_burn_usd)} a year in CI and
         maintenance.
       </p>
+
+      <RiskBreakdown ghosts={report.ghosts} />
 
       <DiffView diff={report.diff} />
 

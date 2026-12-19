@@ -192,7 +192,16 @@ export default function FileTable({
                     </Badge>
                   </td>
                   <td className="px-4 py-3 text-ink-soft">{typeLabel(g)}</td>
-                  <td className="px-4 py-3 text-right">
+                  <td className="whitespace-nowrap px-4 py-3 text-right">
+                    <Link
+                      href={`${base}/graph`}
+                      className={cn(
+                        buttonVariants({ variant: "link", size: "sm" }),
+                        "px-0",
+                      )}
+                    >
+                      Graph
+                    </Link>{" "}
                     <Link
                       href={`${base}/prs/1`}
                       className={cn(
