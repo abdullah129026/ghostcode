@@ -86,6 +86,54 @@ def test_second_job_for_same_repo_carries_diff(monkeypatch):
     assert diff["old_generated_at"] == first.report["generated_at"]
 
 
+def test_reanalysis_trend_grows_across_jobs(monkeypatch):
+    """V2 item 8: each finished analysis appends one trend point for
+    the repo, so the second report's trend shows both runs and the
+    ghost LOC drop from deleting the dead file."""
+    calls = {"n": 0}
+
+    def varying_clone(repo_url, dest):
+        calls["n"] += 1
+        for name in os.listdir(FIXTURE):
+            src = os.path.join(FIXTURE, name)
+            dst = os.path.join(dest, name)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst)
+            else:
+                shutil.copy2(src, dst)
+        if calls["n"] == 2:
+            os.unlink(os.path.join(dest, "truly_dead.py"))
+
+    monkeypatch.setattr(jobs, "_clone", varying_clone)
+    store = JobStore()
+    first = store.create("https://github.com/acme/widgets.git")
+    run_job(store, first.id)
+    assert len(first.report["trend"]) == 1
+    second = store.create("https://github.com/acme/widgets.git")
+    run_job(store, second.id)
+    trend = second.report["trend"]
+    assert len(trend) == 2
+    assert trend[0]["ghost_loc"] == first.report["summary"]["ghost_loc"]
+    assert trend[1]["ghost_loc"] == second.report["summary"]["ghost_loc"]
+    assert trend[1]["ghost_loc"] < trend[0]["ghost_loc"]
+    assert len(store.report_history(second.repo)) == 2
+
+
+def test_history_is_capped_per_repo():
+    from engines.report import TREND_CAP
+
+    store = JobStore()
+    for day in range(TREND_CAP + 5):
+        store.remember_report("acme/widgets", {
+            "generated_at": f"2026-01-01T00:00:{day:02d}+00:00",
+            "summary": {"ghost_files": day, "ghost_symbols": 0,
+                        "ghost_loc": day, "annual_burn_usd": day},
+        })
+    history = store.report_history("acme/widgets")
+    assert len(history) == TREND_CAP
+    assert history[-1]["ghost_files"] == TREND_CAP + 4
+
+
 def test_clone_failure_settles_as_job_error(monkeypatch):
     def boom(repo_url, dest):
         raise JobFailed("clone_failed", "nope")

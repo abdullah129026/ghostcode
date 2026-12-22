@@ -4,6 +4,7 @@ import { int, pct, timeAgo, usd } from "@/lib/format";
 import Stat from "@/components/Stat";
 import DiffView from "@/components/DiffView";
 import RiskBreakdown from "@/components/RiskBreakdown";
+import TrendView from "@/components/TrendView";
 import ReportTabs from "@/components/ReportTabs";
 import { Button } from "@/components/ui/button";
 
@@ -73,6 +74,8 @@ export default function ReportView({
       </p>
 
       <RiskBreakdown ghosts={report.ghosts} />
+
+      <TrendView trend={report.trend} />
 
       <DiffView diff={report.diff} />
 

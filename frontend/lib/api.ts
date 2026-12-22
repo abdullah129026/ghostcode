@@ -71,6 +71,14 @@ export interface ReportDiff {
   ghost_loc_delta: number;
 }
 
+export interface TrendPoint {
+  generated_at: string;
+  ghost_files: number;
+  ghost_symbols: number;
+  ghost_loc: number;
+  annual_burn_usd: number;
+}
+
 export interface Report {
   schema: number;
   generated_at: string;
@@ -84,6 +92,10 @@ export interface Report {
    * backend had one to compare against. Absent on a first analysis,
    * null when the previous report could not be compared. */
   diff?: ReportDiff | null;
+  /** Summary point per analysis run of this repo, oldest first,
+   * capped at the last 20. Absent on reports from before the trend
+   * section; the trend view needs at least two points to draw. */
+  trend?: TrendPoint[];
 }
 
 export type JobState = "queued" | "running" | "done" | "error";

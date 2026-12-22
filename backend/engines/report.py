@@ -18,6 +18,50 @@ REPORT_SCHEMA = 2
 
 GRAPH_NODE_CAP = 500  # the dashboard graph view renders at most this many
 
+TREND_CAP = 20  # summary points kept per repo for the trend view
+
+
+def trend_point(report):
+    """One trend point: the headline numbers of one analysis run.
+
+    Every field traces to the report summary, so a trend bar never
+    shows a number the run itself did not produce.
+    """
+    summary = report["summary"]
+    return {
+        "generated_at": report["generated_at"],
+        "ghost_files": summary["ghost_files"],
+        "ghost_symbols": summary["ghost_symbols"],
+        "ghost_loc": summary["ghost_loc"],
+        "annual_burn_usd": summary["annual_burn_usd"],
+    }
+
+
+def _history_points(history, previous_report):
+    """Prior trend points, oldest first.
+
+    An explicit history (the API job store) wins. Without one, a
+    previous report contributes its own trend, or a single point
+    seeded from its summary when it predates the trend section.
+    Malformed points are dropped instead of failing the analysis.
+    """
+    if history is None and previous_report is not None:
+        history = previous_report.get("trend")
+        if not history:
+            try:
+                history = [trend_point(previous_report)]
+            except (KeyError, TypeError):
+                history = []
+    points = []
+    for point in history or []:
+        if isinstance(point, dict) and all(
+            isinstance(point.get(k), (int, float))
+            for k in ("ghost_files", "ghost_symbols", "ghost_loc",
+                      "annual_burn_usd")
+        ):
+            points.append(point)
+    return points
+
 
 def _export_graph(graph, records, ghost_paths):
     """File-level dependency graph for the dashboard graph view.
@@ -53,7 +97,7 @@ def _export_graph(graph, records, ghost_paths):
 
 
 def build_report(records, graph, sources, repo_label="local",
-                 previous_report=None, workspaces=None):
+                 previous_report=None, workspaces=None, history=None):
     """Assemble the full analysis report from pipeline outputs.
 
     previous_report, when given, is the last report for the same repo:
@@ -108,4 +152,11 @@ def build_report(records, graph, sources, repo_label="local",
             report["diff"] = compare_reports(previous_report, report)
         except ValueError:
             report["diff"] = None
+    # Ghost trend across runs (v2 item 8): prior summary points plus
+    # this run, capped so the report stays small however often a repo
+    # is re-analyzed. One point on a first analysis; the dashboard
+    # only draws the trend from two points up.
+    trend = _history_points(history, previous_report)
+    trend.append(trend_point(report))
+    report["trend"] = trend[-TREND_CAP:]
     return report

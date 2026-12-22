@@ -125,3 +125,57 @@ def test_report_diff_none_when_previous_schema_differs(tmp_path):
     before["schema"] = REPORT_SCHEMA + 1
     after = _build(str(tmp_path), before)
     assert after["diff"] is None
+
+
+def test_report_trend_starts_with_current_point(tmp_path):
+    report = _report(tmp_path)
+    assert len(report["trend"]) == 1
+    point = report["trend"][0]
+    assert point["generated_at"] == report["generated_at"]
+    assert point["ghost_loc"] == report["summary"]["ghost_loc"]
+    assert point["annual_burn_usd"] == report["summary"]["annual_burn_usd"]
+    assert point["ghost_files"] == report["summary"]["ghost_files"]
+
+
+def test_report_trend_appends_to_history_and_caps(tmp_path):
+    from engines.report import TREND_CAP
+
+    history = [
+        {"generated_at": f"2026-01-{day:02d}T00:00:00+00:00",
+         "ghost_files": day, "ghost_symbols": 0, "ghost_loc": day * 10,
+         "annual_burn_usd": day * 5}
+        for day in range(1, TREND_CAP + 6)
+    ]
+    records = analyze(str(tmp_path))
+    _write(tmp_path, "dead.py", "def gone():\n    return 1\n")
+    records = analyze(str(tmp_path))
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, str(tmp_path))
+    report = build_report(records, graph, read_sources(str(tmp_path), records),
+                          repo_label=str(tmp_path), history=history)
+    assert len(report["trend"]) == TREND_CAP
+    # Oldest points drop first; the current run is always last.
+    assert report["trend"][-1]["generated_at"] == report["generated_at"]
+    assert report["trend"][0]["ghost_files"] == 7
+
+
+def test_report_trend_seeds_from_previous_without_trend(tmp_path):
+    before = _report(tmp_path)
+    del before["trend"]  # a report from before the trend section existed
+    after = _build(str(tmp_path), previous_report=before)
+    assert len(after["trend"]) == 2
+    assert after["trend"][0]["generated_at"] == before["generated_at"]
+    assert after["trend"][1]["generated_at"] == after["generated_at"]
+
+
+def test_report_trend_drops_malformed_history_points(tmp_path):
+    _write(tmp_path, "dead.py", "def gone():\n    return 1\n")
+    records = analyze(str(tmp_path))
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, str(tmp_path))
+    report = build_report(
+        records, graph, read_sources(str(tmp_path), records),
+        repo_label=str(tmp_path),
+        history=[{"ghost_loc": "lots"}, "junk", None],
+    )
+    assert len(report["trend"]) == 1  # only the current run survives

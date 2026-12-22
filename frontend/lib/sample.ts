@@ -118,6 +118,31 @@ export const sampleReport: Report = {
     params: { cost_per_loc: 0.5 },
     llm_pricing: { model: "groq/llama-3.3-70b-versatile" },
   },
+  // Demo trend ending at the summary above; the middle point is the
+  // diff's old state (ghost LOC and burn before the +940/+245 move).
+  trend: [
+    {
+      generated_at: "2026-10-05T04:00:00Z",
+      ghost_files: 4,
+      ghost_symbols: 3,
+      ghost_loc: 14100,
+      annual_burn_usd: 4810,
+    },
+    {
+      generated_at: "2026-10-12T04:00:00Z",
+      ghost_files: 3,
+      ghost_symbols: 2,
+      ghost_loc: 11336,
+      annual_burn_usd: 3955,
+    },
+    {
+      generated_at: "2026-10-19T04:00:00Z",
+      ghost_files: 3,
+      ghost_symbols: 2,
+      ghost_loc: 12276,
+      annual_burn_usd: 4200,
+    },
+  ],
   // Demo diff, consistent with the ghosts above: one new ghost
   // (api/deprecated_endpoints.py, $330/yr, 980 LOC), one resolved
   // (utils/old_mailer.py, $85/yr, 40 LOC), one risk move

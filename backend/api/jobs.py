@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from engines import SourceTooLargeError, read_sources
-from engines.report import build_report
+from engines.report import TREND_CAP, build_report, trend_point
 from ingest.cli import analyze
 from ingest.graph import add_resolved_edges, build_graph
 from ingest.walk import WalkError
@@ -71,18 +71,30 @@ class JobStore:
         # a "diff" section (v2 item 3). Bounded like the job registry:
         # one entry per distinct repo, oldest dropped past the cap.
         self._latest_by_repo: dict[str, dict] = {}
+        # Summary trend points per repo label (v2 item 8), oldest
+        # first, capped per repo and evicted with the latest report.
+        self._history_by_repo: dict[str, list[dict]] = {}
 
     def latest_report(self, repo: str) -> dict | None:
         """The last finished report for this repo label, if any."""
         with self._lock:
             return self._latest_by_repo.get(repo)
 
+    def report_history(self, repo: str) -> list[dict]:
+        """Prior trend points for this repo label, oldest first."""
+        with self._lock:
+            return list(self._history_by_repo.get(repo, []))
+
     def remember_report(self, repo: str, report: dict) -> None:
         with self._lock:
             self._latest_by_repo[repo] = report
+            history = self._history_by_repo.setdefault(repo, [])
+            history.append(trend_point(report))
+            del history[:-TREND_CAP]
             while len(self._latest_by_repo) > self._max_jobs:
                 oldest = next(iter(self._latest_by_repo))
                 del self._latest_by_repo[oldest]
+                self._history_by_repo.pop(oldest, None)
 
     def create(self, repo_url: str) -> Job:
         job = Job(
@@ -137,7 +149,7 @@ def _clone(repo_url: str, dest: str) -> None:
 
 
 def _run_pipeline(root: str, label: str, previous_report=None,
-                  on_phase=None) -> dict:
+                  on_phase=None, history=None) -> dict:
     def enter(phase):
         if on_phase is not None:
             on_phase(phase)
@@ -164,6 +176,7 @@ def _run_pipeline(root: str, label: str, previous_report=None,
         records, graph, sources, repo_label=label,
         previous_report=previous_report,
         workspaces=detect_workspaces(root),
+        history=history,
     )
 
 
@@ -187,6 +200,7 @@ def run_job(store: JobStore, job_id: str) -> None:
             job.report = _run_pipeline(
                 tmp, job.repo, previous,
                 on_phase=lambda phase: setattr(job, "phase", phase),
+                history=store.report_history(job.repo),
             )
         job.status = "done"
         store.remember_report(job.repo, job.report)
