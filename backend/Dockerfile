@@ -21,7 +21,7 @@ RUN useradd -m -u 10001 ghostcode && chown -R ghostcode:ghostcode /srv/ghostcode
 USER ghostcode
 
 EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=5s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"
+HEALTHCHECK --interval=30s --timeout=5s CMD sh -c "python -c \"import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '8000') + '/health')\""
 
 # single worker: the rate limiter is per-process by design (see api/security.py)
 CMD ["sh", "-c", "uvicorn api.app:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
