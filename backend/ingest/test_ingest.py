@@ -322,6 +322,19 @@ def test_js_new_expression_records_receiver_type():
                                         "other": ["ns.Store"]}
 
 
+def test_js_new_expression_records_a_call_edge():
+    # `new App()` uses App like Python's `App()`: without a call edge a
+    # locally defined class instantiated this way reads as a ghost.
+    # Dotted constructors split into receiver and name, and argument
+    # references ride along like a normal call.
+    record = extract_file("a.js", b"const app = new App(helper);\n"
+                                   b"const other = new ns.Store();\n")
+    assert {"name": "App", "receiver": None, "lineno": 1,
+            "args": ["helper"]} in record["calls"]
+    assert {"name": "Store", "receiver": "ns", "lineno": 2,
+            "args": []} in record["calls"]
+
+
 def test_js_plain_assignment_new_records_receiver_type():
     # A bare `store = new Store();` statement records the type too.
     record = extract_file("a.js", b"store = new Store();\nstore.create();\n")

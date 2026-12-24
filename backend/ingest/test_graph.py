@@ -1289,3 +1289,22 @@ def test_reexport_alias_and_star_chase_to_definition(tmp_path):
     edges = call_edges(root, records)
     assert ("main.js", "lib.js", "function", "greet", "call") in edges
     assert ("main.js", "lib.js", "function", "wave", "call") in edges
+
+
+def test_js_class_instantiated_with_new_is_not_a_ghost(tmp_path):
+    # End to end: a locally defined class used only via `new App()`
+    # is live; the never-instantiated control class stays a ghost.
+    (tmp_path / "main.js").write_text(
+        "class App { run() { return 1; } }\n"
+        "class Unused { run() { return 2; } }\n"
+        "const app = new App();\n"
+        "app.run();\n")
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    report = detect_ghosts(records, graph)
+    sym_ghosts = {(_norm_path(s["path"]), s["name"])
+                  for s in report["symbols"]}
+    assert ("main.js", "App") not in sym_ghosts
+    assert ("main.js", "Unused") in sym_ghosts

@@ -436,6 +436,20 @@ def _extract_js(root):
             if record is not None:
                 kind, payload = record
                 (imports if kind == "import" else calls).append(payload)
+        elif node.type == "new_expression":
+            # `new App()` uses App exactly like Python's `App()` call;
+            # without a call edge a locally defined class instantiated
+            # this way was flagged as a ghost.
+            ctor = node.child_by_field_name("constructor")
+            if ctor is not None:
+                dotted = _text(ctor)
+                if "." in dotted:
+                    receiver, _, name = dotted.rpartition(".")
+                else:
+                    receiver, name = None, dotted
+                calls.append(schema.call_record(
+                    name, receiver, _lineno(node),
+                    args=_js_call_args(node)))
         elif node.type in ("jsx_opening_element", "jsx_self_closing_element"):
             # `<Progress/>` is a real reference to the component; lowercase
             # names are intrinsic elements (<div>), not references.
