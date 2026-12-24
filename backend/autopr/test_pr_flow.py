@@ -64,9 +64,10 @@ def harness(tmp_path, monkeypatch):
     def fake_clone(url, dest):
         shutil.copytree(src, dest, dirs_exist_ok=True)
 
-    def fake_push(root, branch, authed_url, token):
+    def fake_push(root, branch, url, token):
         calls["pushed"] = branch
-        assert "ghp_" not in authed_url or True  # redaction is unit-tested
+        # the token must never ride in the push URL (2026-12-24 fix)
+        assert token not in url
 
     def fake_open(token, owner_repo, branch, files, summary):
         calls["opened"] = (owner_repo, branch, [f["path"] for f in files])

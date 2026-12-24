@@ -7,9 +7,15 @@ path redacts it before it can reach a log line or an API response.
 
 The clone is anonymous: public repos need no token to clone, and git
 stores the clone URL in the clone's .git/config, where the repo's own
-test suite runs next. The authenticated URL is passed as a one-shot
-argument to `git push` only, and never written into the repo's config,
-so a discarded clone leaves no credential behind.
+test suite runs next. The token is never in any argv or environment
+(security pass 2026-12-24): `git push` receives it through a
+credential helper reading an inherited pipe fd, so a concurrent job's
+untrusted tests polling /proc find neither cmdline nor environ with
+the credential in it. Before the push, the .git state the tests could
+have tampered with (config, HEAD, commondir/gitdir/alternates) is
+restored from a pre-test snapshot and HEAD is verified, and hooks are
+disabled, so test code cannot redirect the push or execute as the
+API user through a planted pre-push hook.
 """
 
 import logging
@@ -24,7 +30,19 @@ log = logging.getLogger("ghostcode.autopr.github")
 COMMIT_AUTHOR_NAME = "GhostCode"
 COMMIT_AUTHOR_EMAIL = "ghostcode@fluxyai.codes"
 
-_GIT_ENV = {"GIT_TERMINAL_PROMPT": "0"}
+# Scrubbed git environment, built from scratch: the API process env
+# (server secrets included) must not ride into git children, whose
+# /proc environ same-UID code could otherwise read. No system/global
+# config either: credential helpers and insteadOf rewrites come only
+# from the -c flags this module sets explicitly.
+_GIT_ENV = {
+    "PATH": "/usr/local/bin:/usr/bin:/bin",
+    "HOME": "/nonexistent",
+    "LANG": "C.UTF-8",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+}
 REDACTED = "[redacted]"
 
 
@@ -49,9 +67,9 @@ class PrError(Exception):
 def redact(text: str, token: str) -> str:
     """Remove the token from text, raw and percent-encoded.
 
-    git echoes the encoded form (authed_clone_url quotes the token),
-    so replacing only the raw token leaves the credential in the
-    error whenever the token holds a URL-special character.
+    Older code spliced the token into the push URL and git echoed the
+    percent-encoded form; redact both forms so no error path can carry
+    the credential even if a future change reintroduces a URL token.
     """
     if not text or not token:
         return text or ""
@@ -59,24 +77,59 @@ def redact(text: str, token: str) -> str:
     return redacted.replace(quote(token, safe=""), REDACTED)
 
 
-def _git(args: list, cwd: str, token: str = "", timeout: int = 180) -> str:
-    """Run git. Raises GitError with a redacted, truncated message."""
-    env = dict(os.environ, **_GIT_ENV)
+def _git(args: list, cwd: str, token: str = "", timeout: int = 180,
+         credential: bool = False) -> str:
+    """Run git. Raises GitError with a redacted, truncated message.
+
+    With credential=True the token reaches git only through a
+    credential helper reading an inherited pipe fd: never argv, never
+    env, never the repo config. The helper is reset first so a
+    tampered repo config cannot substitute its own helper.
+    """
+    read_fd = write_fd = None
+    config = []
+    if credential:
+        read_fd, write_fd = os.pipe()
+        config = [
+            "-c", "credential.helper=",
+            "-c", f"credential.helper=!f() {{ cat /proc/self/fd/{read_fd}; }}; f",
+        ]
     try:
-        proc = subprocess.run(
-            ["git", *args],
+        proc = subprocess.Popen(
+            ["git", *config, *args],
             cwd=cwd,
-            env=env,
-            capture_output=True,
+            env=dict(_GIT_ENV),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            pass_fds=(read_fd,) if credential else (),
         )
+    except OSError as exc:
+        if read_fd is not None:
+            os.close(read_fd)
+            os.close(write_fd)
+        raise GitError("git_failed", redact(str(exc)[:300], token))
+    if credential:
+        os.close(read_fd)
+        try:
+            os.write(
+                write_fd,
+                f"username=x-access-token\npassword={token}\n".encode(),
+            )
+        except BrokenPipeError:
+            pass  # git exited before asking; its error surfaces below
+        finally:
+            os.close(write_fd)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
         raise GitError("git_timeout", "git took too long and was stopped")
     if proc.returncode != 0:
-        detail = "; ".join((proc.stderr or "git failed").splitlines())
+        detail = "; ".join((stderr or "git failed").splitlines())
         raise GitError("git_failed", redact(detail[:300], token))
-    return proc.stdout or ""
+    return stdout or ""
 
 
 def _clone(url: str, dest: str, token: str = "") -> None:
@@ -92,21 +145,14 @@ def _clone(url: str, dest: str, token: str = "") -> None:
         raise GitError("clone_failed", exc.message)
 
 
-def authed_clone_url(canonical_url: str, token: str) -> str:
-    """Splice the token into a validated https://github.com/o/r.git URL."""
-    return canonical_url.replace(
-        "https://", f"https://{quote(token, safe='')}@", 1
-    )
-
-
 def clone_repo(canonical_url: str, dest: str) -> None:
     """Clone a public repo anonymously, with no token in the URL.
 
     The token is deliberately not used here: git stores the clone URL
     in the clone's .git/config, and the repo's own test suite runs
     inside that clone next, so an authed URL would hand the token to
-    untrusted repo code. The token goes only to `git push`, as a
-    one-shot argument (see push_branch).
+    untrusted repo code. The token goes only to `git push`, through a
+    credential-helper pipe fd (see push_branch).
     """
     _clone(canonical_url, dest)
 
@@ -149,10 +195,95 @@ def create_delete_commit(root: str, files: list, branch: str) -> None:
     )
 
 
-def push_branch(root: str, branch: str, authed_url: str, token: str) -> None:
-    """Push the branch. The authed URL is a one-shot push target."""
+# .git files untrusted tests could tamper with to redirect the push
+# (config insteadOf / credential.helper / fsmonitor), execute as the
+# API user (hooks, covered by core.hooksPath below), or point git at
+# a crafted repo (commondir/gitdir/alternates). Snapshotted before
+# the sandbox run and restored verbatim before the push.
+_GIT_STATE_FILES = (
+    "config",
+    "HEAD",
+    "commondir",
+    "gitdir",
+    os.path.join("objects", "info", "alternates"),
+)
+
+
+def _head_sha(root: str) -> str:
+    """HEAD commit sha read from .git files, never by running git in a
+    repo untrusted code may have tampered with."""
+    git_dir = os.path.join(root, ".git")
+    with open(os.path.join(git_dir, "HEAD")) as f:
+        head = f.read().strip()
+    if not head.startswith("ref:"):
+        return head
+    ref = head[4:].strip()
+    ref_path = os.path.join(git_dir, ref)
+    if os.path.isfile(ref_path):
+        with open(ref_path) as f:
+            return f.read().strip()
+    packed = os.path.join(git_dir, "packed-refs")
+    if os.path.isfile(packed):
+        with open(packed) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 2 and parts[1] == ref:
+                    return parts[0]
+    raise GitError("git_failed", "could not resolve HEAD in the clone")
+
+
+def snapshot_git_state(root: str) -> dict:
+    """Capture .git state + HEAD before untrusted tests run."""
+    git_dir = os.path.join(root, ".git")
+    files = {}
+    for rel in _GIT_STATE_FILES:
+        path = os.path.join(git_dir, rel)
+        files[rel] = open(path, "rb").read() if os.path.isfile(path) else None
+    return {"files": files, "head": _head_sha(root)}
+
+
+def restore_git_state(root: str, state: dict) -> None:
+    """Undo any .git tampering by the test run; verify HEAD is the
+    commit that was created before the tests, nothing else pushes."""
+    git_dir = os.path.join(root, ".git")
+    if not os.path.isdir(git_dir):
+        raise GitError("git_failed", "clone .git directory was replaced")
+    for rel, content in state["files"].items():
+        path = os.path.join(git_dir, rel)
+        if content is None:
+            if os.path.lexists(path):
+                os.remove(path)
+        else:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(content)
+    if _head_sha(root) != state["head"]:
+        raise GitError(
+            "git_failed",
+            "HEAD changed during the sandbox run; refusing to push",
+        )
+
+
+def push_branch(root: str, branch: str, canonical_url: str,
+                token: str) -> None:
+    """Push the branch to the plain URL; token via credential fd only.
+
+    safe.directory: the clone is owned by the job's sandbox UID after
+    the test run, which git would otherwise refuse as dubious
+    ownership. core.hooksPath=/dev/null: a pre-push hook planted by
+    test code must never execute as the API user.
+    """
     try:
-        _git(["push", "--", authed_url, f"{branch}:{branch}"], cwd=root, token=token)
+        _git(
+            [
+                "-c", f"safe.directory={root}",
+                "-c", "core.hooksPath=/dev/null",
+                "push", "--", canonical_url, f"{branch}:{branch}",
+            ],
+            cwd=root,
+            token=token,
+            credential=True,
+        )
     except GitError as exc:
         raise GitError("push_failed", exc.message)
 

@@ -34,9 +34,11 @@ a green run pushes the branch and opens the PR.
 
 The GitHub token is supplied per request in the POST /pr body
 (Pydantic SecretStr). It lives only in the worker thread's call stack,
-is passed to `git push` as a one-shot URL argument (never written to
-the repo config), and every error path redacts it before it can reach
-a log line or an API response. It is never persisted.
+reaches `git push` only through a credential-helper pipe fd (see the
+2026-12-24 update below; it was originally a one-shot URL argument),
+never written to the repo config, and every error path redacts it
+before it can reach a log line or an API response. It is never
+persisted.
 
 Eligibility is the trust contract (`backend/autopr/select.py`): only
 ghost FILES with LOW deletion risk (confidence >= 0.85) are deletable,
@@ -64,3 +66,41 @@ subset of the eligible set. Symbols and MED/HIGH risk files stay human.
   brief's hard rule is "the auto-PR never opens without a green
   sandbox test run", and a silent pass would be the exact false
   confidence this product exists to kill.
+
+## Update 2026-12-24: per-job UID boundary, token out of argv
+
+The 2026-12-24 security pass (CLOUD-AND-DEPLOYMENT) confirmed a
+cross-job token theft: untrusted tests ran as the API user while a
+concurrent job's `git push` carried the user's token in its argv, so
+test code could poll /proc and read it (and the API environ). Fixed
+in the same $0 single container:
+
+6. Per-job UID boundary. The image installs one setuid launcher
+   (`backend/autopr/sandbox_launch.c`, root-owned, 4755). Only the
+   API user (10001) may invoke it; it hands the fresh clone and
+   throwaway home to a per-job UID (20000-20063, one slot per running
+   job, group = API group with setgid dirs and no world bits, so the
+   API can still push and delete while other jobs get nothing), then
+   drops irreversibly: no supplementary groups, no_new_privs,
+   dumpable off, env re-scrubbed, extra fds closed. A configured
+   launcher that fails fails the gate closed; tests never fall back
+   to running as the API user. Outside the image (dev/CI) no launcher
+   is configured and commands run as the current user.
+7. Token never in argv or env. `git push` gets it through a
+   credential helper reading an inherited pipe fd
+   (`/proc/self/fd/N`, so fd numbers above 9 work under dash). Git
+   children also get a scrubbed environment built from scratch.
+8. .git tamper restore. Config, HEAD, commondir, gitdir and
+   alternates are snapshotted before the test run and restored
+   before the push; HEAD must still be the pre-test commit, and
+   hooks are disabled (`core.hooksPath=/dev/null`), so test code
+   cannot redirect the push with an insteadOf rewrite or execute as
+   the API user through a planted pre-push hook.
+9. Image code is root-owned and world-readable only; neither the API
+   user nor test code can rewrite it.
+
+Residual risk, unchanged in kind: no network isolation (egress and
+localhost API reachable from tests), no cgroup (a setsid grandchild
+keeps its job UID and rlimits and can burn CPU/network, but cannot
+read the API or another job), resource exhaustion within rlimits.
+The container/gVisor upgrade path stands.

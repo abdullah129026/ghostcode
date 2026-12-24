@@ -13,11 +13,25 @@ Untrusted repo code runs here, so this module is paranoid on purpose:
 - the API never sees raw test output (assertion diffs can contain
   source lines); it gets a one-line verdict, counts only.
 
+- per-job UID boundary (security pass 2026-12-24): in the Docker
+  image, GHOSTCODE_SANDBOX_LAUNCHER points at a setuid launcher
+  (sandbox_launch.c) that drops every untrusted command to its own
+  UID (20000-20063, one slot per running job), no supplementary
+  groups, no_new_privs, env re-scrubbed, extra fds closed. Untrusted
+  code therefore cannot read the API process's /proc environ or
+  cmdline, another job's clone, or a concurrent job's git push. If
+  the launcher is configured but fails, the gate fails closed; it
+  never falls back to running tests as the API user. Outside the
+  image (dev/CI, no launcher configured) commands run as the current
+  user, which is a dev convenience, not the deployed boundary.
+
 Known residual risk, stated plainly: the sandbox does not isolate the
 network (no netns without privileges on the free tier), so dependency
-installs and test runs can reach the internet. The upgrade path is a
-real container boundary (Docker/gVisor) when the project outgrows $0.
-See docs/adr/0001-auto-pr-sandbox.md.
+installs and test runs can reach the internet and the API on
+localhost. A detached grandchild that setsid()s keeps its job UID
+(and its rlimits) but cannot cross into the API or another job. The
+upgrade path is a real container boundary (Docker/gVisor) when the
+project outgrows $0. See docs/adr/0001-auto-pr-sandbox.md.
 """
 
 import logging
@@ -44,6 +58,46 @@ LOG_TAIL_LINES = 40
 # can otherwise grow the API worker without bound (security pass
 # 2026-12-04, F1); the tail contract below only needs the end of it.
 _CAPTURE_LIMIT = 1024 * 1024
+
+# Per-job sandbox UIDs, allocated for the duration of one run_tests
+# call so concurrent jobs never share an identity (a shared sandbox
+# UID would let one job's tests read or tamper with another's clone).
+_SANDBOX_UIDS = range(20000, 20064)
+_uid_lock = threading.Lock()
+_uids_in_use: set = set()
+
+
+def _launcher() -> str:
+    return os.environ.get("GHOSTCODE_SANDBOX_LAUNCHER", "")
+
+
+def _acquire_uid() -> int:
+    with _uid_lock:
+        for uid in _SANDBOX_UIDS:
+            if uid not in _uids_in_use:
+                _uids_in_use.add(uid)
+                return uid
+    raise SandboxError(
+        "sandbox_unavailable", "all sandbox UID slots are in use"
+    )
+
+
+def _release_uid(uid) -> None:
+    if uid is None:
+        return
+    with _uid_lock:
+        _uids_in_use.discard(uid)
+
+
+def _wrap(argv: list, ctx, prepare: bool = False) -> list:
+    """Prefix argv with the setuid launcher when one is configured."""
+    if not ctx:
+        return argv
+    wrapped = [ctx["launcher"], str(ctx["uid"]), ctx["root"], ctx["home"]]
+    if prepare:
+        wrapped.append("--prepare")
+    return [*wrapped, "--", *argv]
+
 
 _PYTEST_MARKERS = (
     "pytest.ini",
@@ -147,7 +201,8 @@ def _drain(stream, sink: bytearray) -> None:
         stream.close()
 
 
-def _run(argv: list, root: str, env: dict, timeout: int) -> subprocess.CompletedProcess:
+def _run(argv: list, root: str, env: dict, timeout: int,
+         ctx=None, prepare: bool = False) -> subprocess.CompletedProcess:
     """Run a sandboxed command with bounded output capture.
 
     The child runs in its own process group (start_new_session), so a
@@ -156,15 +211,26 @@ def _run(argv: list, root: str, env: dict, timeout: int) -> subprocess.Completed
     grandchild that calls setsid() itself still escapes the group
     kill; that needs a cgroup, which the $0 host does not offer.
     """
-    proc = subprocess.Popen(
-        argv,
-        cwd=root,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-        preexec_fn=_child_limits(),
-    )
+    try:
+        proc = subprocess.Popen(
+            _wrap(argv, ctx, prepare),
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            preexec_fn=_child_limits(),
+        )
+    except OSError as exc:
+        if ctx:
+            # Fail closed: a configured launcher that cannot run must
+            # never degrade into tests running as the API user.
+            raise SandboxError(
+                "sandbox_unavailable",
+                "sandbox launcher could not start; refusing to run "
+                "untrusted tests as the API user",
+            ) from exc
+        raise
     out, err = bytearray(), bytearray()
     readers = [
         threading.Thread(target=_drain, args=(proc.stdout, out),
@@ -195,11 +261,12 @@ def _tail(proc: subprocess.CompletedProcess) -> str:
     return "\n".join(out.splitlines()[-LOG_TAIL_LINES:])
 
 
-def _install(argv: list, root: str, env: dict, label: str) -> subprocess.CompletedProcess:
+def _install(argv: list, root: str, env: dict, label: str,
+             ctx=None) -> subprocess.CompletedProcess:
     """One dependency install, with its wall-clock timeout converted to
     a gate verdict: a hung install is a failed gate, not a crash."""
     try:
-        return _run(argv, root, env, SANDBOX_TIMEOUT)
+        return _run(argv, root, env, SANDBOX_TIMEOUT, ctx)
     except subprocess.TimeoutExpired:
         raise SandboxError(
             "deps_install_failed",
@@ -207,7 +274,7 @@ def _install(argv: list, root: str, env: dict, label: str) -> subprocess.Complet
         )
 
 
-def _install_deps(root: str, runner: str, env: dict) -> None:
+def _install_deps(root: str, runner: str, env: dict, ctx=None) -> None:
     """Best-effort dependency install inside the sandbox.
 
     A repo whose deps cannot install cannot produce a trustworthy
@@ -226,6 +293,7 @@ def _install_deps(root: str, runner: str, env: dict) -> None:
                 root,
                 env,
                 f"pip install for {os.path.basename(req)}",
+                ctx,
             )
             if proc.returncode != 0:
                 raise SandboxError(
@@ -239,7 +307,7 @@ def _install_deps(root: str, runner: str, env: dict) -> None:
             if os.path.exists(lock)
             else ["npm", "install", "--no-audit", "--no-fund"]
         )
-        proc = _install(argv, root, env, "npm install")
+        proc = _install(argv, root, env, "npm install", ctx)
         if proc.returncode != 0:
             raise SandboxError("deps_install_failed", "npm install failed")
 
@@ -273,9 +341,26 @@ def run_tests(root: str) -> tuple[bool, str, str]:
         )
     home = tempfile.mkdtemp(prefix="ghostcode-sandbox-home-")
     env = _scrubbed_env(home)
+    ctx = None
+    uid = None
     try:
+        launcher = _launcher()
+        if launcher:
+            uid = _acquire_uid()
+            ctx = {"launcher": launcher, "uid": uid,
+                   "root": root, "home": home}
+            # Hand the fresh clone + home to the job UID once, before
+            # any untrusted code runs. A nonzero exit fails the gate.
+            prep = _run(["/bin/true"], root, env, SANDBOX_TIMEOUT,
+                        ctx, prepare=True)
+            if prep.returncode != 0:
+                raise SandboxError(
+                    "sandbox_unavailable",
+                    "sandbox launcher could not prepare the workspace; "
+                    "refusing to run untrusted tests as the API user",
+                )
         log.info("sandbox installing deps runner=%s", runner)
-        _install_deps(root, runner, env)
+        _install_deps(root, runner, env, ctx)
         if runner == "pytest":
             argv = [
                 sys.executable,
@@ -289,7 +374,7 @@ def run_tests(root: str) -> tuple[bool, str, str]:
             argv = ["npm", "test", "--silent"]
         log.info("sandbox running tests runner=%s", runner)
         try:
-            proc = _run(argv, root, env, SANDBOX_TIMEOUT)
+            proc = _run(argv, root, env, SANDBOX_TIMEOUT, ctx)
         except subprocess.TimeoutExpired:
             raise SandboxError(
                 "tests_timeout",
@@ -300,4 +385,5 @@ def run_tests(root: str) -> tuple[bool, str, str]:
         log.info("sandbox finished runner=%s passed=%s", runner, proc.returncode == 0)
         return proc.returncode == 0, summary, tail
     finally:
+        _release_uid(uid)
         shutil.rmtree(home, ignore_errors=True)

@@ -85,7 +85,7 @@ def test_install_deps_failure_fails_the_gate(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sandbox,
         "_run",
-        lambda argv, root, env, timeout: subprocess.CompletedProcess(
+        lambda argv, root, env, timeout, ctx=None: subprocess.CompletedProcess(
             argv, 1, stdout="", stderr="ERROR: no matching distribution"
         ),
     )
@@ -102,7 +102,7 @@ def test_install_deps_timeout_fails_the_gate(tmp_path, monkeypatch):
     (tmp_path / "requirements.txt").write_text("requests\n")
     (tmp_path / "package.json").write_text('{"name": "x"}')
 
-    def _hang(argv, root, env, timeout):
+    def _hang(argv, root, env, timeout, ctx=None):
         raise subprocess.TimeoutExpired(argv, timeout)
 
     monkeypatch.setattr(sandbox, "_run", _hang)
@@ -120,7 +120,7 @@ def test_install_deps_npm_failure_fails_the_gate(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sandbox,
         "_run",
-        lambda argv, root, env, timeout: subprocess.CompletedProcess(
+        lambda argv, root, env, timeout, ctx=None: subprocess.CompletedProcess(
             argv, 1, stdout="", stderr="npm ERR! 404 Not Found"
         ),
     )
@@ -138,7 +138,7 @@ def test_run_tests_npm_green(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox, "detect_runner", lambda root: "npm")
     monkeypatch.setattr(sandbox, "SANDBOX_TIMEOUT", 120)
 
-    def _fake_run(argv, root, env, timeout):
+    def _fake_run(argv, root, env, timeout, ctx=None):
         if argv[1] in ("ci", "install"):
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         return subprocess.CompletedProcess(
@@ -187,7 +187,7 @@ def test_run_tests_timeout_fails_the_gate(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(sandbox, "SANDBOX_TIMEOUT", 120)
 
-    def _hang(argv, root, env, timeout):
+    def _hang(argv, root, env, timeout, ctx=None):
         raise subprocess.TimeoutExpired(argv, timeout)
 
     monkeypatch.setattr(sandbox, "_run", _hang)
@@ -288,3 +288,99 @@ def test_child_limits_apply_rlimits_in_subprocess():
     )
     assert proc.returncode == 0, proc.stderr
     assert int(proc.stdout.strip()) == sandbox.SANDBOX_MEM_MB * 1024 * 1024
+
+
+def test_launcher_failure_fails_closed(tmp_path, monkeypatch):
+    """Security pass 2026-12-24: with a launcher configured, a launcher
+    that cannot start must fail the gate, never fall back to running
+    untrusted tests as the API user."""
+    _fixture_repo(str(tmp_path))
+    monkeypatch.setenv(
+        "GHOSTCODE_SANDBOX_LAUNCHER", "/nonexistent/ghostcode-sandbox-launch"
+    )
+    with pytest.raises(sandbox.SandboxError) as exc:
+        run_tests(str(tmp_path))
+    assert exc.value.code == "sandbox_unavailable"
+
+
+def test_sandbox_uid_slots_are_unique_and_released():
+    first = sandbox._acquire_uid()
+    second = sandbox._acquire_uid()
+    try:
+        assert first != second
+        assert 20000 <= first <= 20063
+        assert 20000 <= second <= 20063
+    finally:
+        sandbox._release_uid(first)
+        sandbox._release_uid(second)
+    # released slots are reusable, none leak
+    again = sandbox._acquire_uid()
+    sandbox._release_uid(again)
+
+
+@pytest.mark.skipif(
+    os.geteuid() != 0,
+    reason="real UID-drop proof needs root to install the setuid "
+           "launcher; CI runs unprivileged and covers the wrap/fail-"
+           "closed paths instead",
+)
+def test_launcher_drops_to_per_job_uid(tmp_path, monkeypatch):
+    """End to end with the real C launcher through sandbox._run:
+    untrusted code runs as a per-job UID, cannot read a 0600 canary
+    owned by the API side, cannot read the parent process environ,
+    and sees a scrubbed env. (Direct _run, not run_tests: the venv
+    python under $HOME is not traversable by the sandbox UID, while
+    the image python at /usr/local/bin is.)"""
+    import shutil as _shutil
+    import tempfile
+
+    if not _shutil.which("gcc"):
+        pytest.skip("gcc not available to build the launcher")
+    launcher = str(tmp_path / "ghostcode-sandbox-launch")
+    subprocess.run(
+        ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-o", launcher,
+         os.path.join(os.path.dirname(__file__), "sandbox_launch.c")],
+        check=True, capture_output=True, text=True,
+    )
+    os.chmod(launcher, 0o4755)
+
+    workspace = tempfile.mkdtemp(prefix="ghostcode-pr-")
+    home = tempfile.mkdtemp(prefix="ghostcode-sandbox-home-")
+    canary = "/tmp/ghostcode-canary-test"
+    uid = sandbox._acquire_uid()
+    try:
+        with open(canary, "w") as f:
+            f.write("CANARY")
+        os.chmod(canary, 0o600)
+        with open(os.path.join(workspace, "app.py"), "w") as f:
+            f.write("X = 1\n")
+        monkeypatch.setenv("GHOSTCODE_TEST_SECRET", "shh")
+        ctx = {"launcher": launcher, "uid": uid,
+               "root": workspace, "home": home}
+        script = (
+            "set -e; "
+            "u=$(id -u); [ \"$u\" -ge 20000 ] && [ \"$u\" -le 20063 ]; "
+            "[ \"$u\" != \"" + str(os.getuid()) + "\" ]; "
+            "if cat /tmp/ghostcode-canary-test 2>/dev/null; then exit 3; fi; "
+            "if cat /proc/" + str(os.getpid()) + "/environ >/dev/null 2>&1; "
+            "then exit 4; fi; "
+            "[ -z \"$GHOSTCODE_TEST_SECRET\" ]; "
+            "echo made > made.txt; echo uid=$u"
+        )
+        proc = sandbox._run(
+            ["/bin/sh", "-c", script], workspace,
+            sandbox._scrubbed_env(home), timeout=30,
+            ctx=ctx, prepare=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "uid=" in proc.stdout
+        made = os.stat(os.path.join(workspace, "made.txt"))
+        assert made.st_uid == uid
+        assert made.st_gid == 10001  # API group keeps push/delete access
+        assert made.st_mode & 0o007 == 0  # world gets nothing
+    finally:
+        sandbox._release_uid(uid)
+        _shutil.rmtree(workspace, ignore_errors=True)
+        _shutil.rmtree(home, ignore_errors=True)
+        if os.path.exists(canary):
+            os.remove(canary)

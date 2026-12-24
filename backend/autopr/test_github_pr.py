@@ -10,7 +10,6 @@ from autopr.github_pr import (
     GitError,
     PrError,
     _clone,
-    authed_clone_url,
     create_delete_commit,
     open_pull_request,
     pr_body,
@@ -94,12 +93,6 @@ def test_create_delete_commit_rejects_missing_file(origin, tmp_path):
     assert exc.value.code == "file_missing"
 
 
-def test_authed_clone_url_splices_token():
-    url = authed_clone_url("https://github.com/o/r.git", TOKEN)
-    assert url == f"https://{TOKEN}@github.com/o/r.git"
-    assert "github.com/o/r.git" in url
-
-
 def test_clone_repo_clones_anonymously(monkeypatch):
     """The clone must never carry the token: git stores the clone URL
     in .git/config, and the repo's own test suite runs inside that
@@ -168,10 +161,20 @@ def test_clone_repo_leaves_no_credential_in_config(origin, tmp_path):
 
 
 def test_git_errors_redact_the_token(monkeypatch):
-    def boom(*a, **k):
-        raise subprocess.TimeoutExpired("git", 1)
+    class _Hang:
+        def __init__(self):
+            self.calls = 0
 
-    monkeypatch.setattr(subprocess, "run", boom)
+        def communicate(self, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise subprocess.TimeoutExpired("git", 1)
+            return "", "" 
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: _Hang())
     with pytest.raises(GitError) as exc:
         github_pr._git(["clone", TOKEN], cwd="/tmp", token=TOKEN)
     assert TOKEN not in exc.value.message
@@ -268,13 +271,13 @@ def test_git_nonzero_exit_redacts_token(monkeypatch):
     """The nonzero-exit path (not just the timeout path) must redact the
     token: this is the branch that could leak it into an error message."""
 
-    def fake_run(*a, **k):
-        return subprocess.CompletedProcess(
-            a[0] if a else [], 1, stdout="",
-            stderr=f"fatal: authentication failed for {TOKEN}\n",
-        )
+    class _Fail:
+        returncode = 1
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+        def communicate(self, timeout=None):
+            return "", f"fatal: authentication failed for {TOKEN}\n"
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: _Fail())
     with pytest.raises(GitError) as exc:
         github_pr._git(["clone", TOKEN], cwd="/tmp", token=TOKEN)
     assert exc.value.code == "git_failed"
@@ -336,18 +339,96 @@ def test_git_errors_redact_percent_encoded_token(monkeypatch):
     token = "tok/en+ab c"
     encoded = quote(token, safe="")
 
-    def fake_run(*a, **k):
-        return subprocess.CompletedProcess(
-            a[0] if a else [], 1, stdout="",
-            stderr=(f"fatal: could not read Password for "
-                    f"'http://{encoded}@127.0.0.1:1': "
-                    f"terminal prompts disabled\n"),
-        )
+    class _Fail:
+        returncode = 1
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+        def communicate(self, timeout=None):
+            return "", (f"fatal: could not read Password for "
+                        f"'http://{encoded}@127.0.0.1:1': "
+                        f"terminal prompts disabled\n")
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: _Fail())
     with pytest.raises(GitError) as exc:
         github_pr._git(["clone", "x"], cwd="/tmp", token=token)
     assert exc.value.code == "git_failed"
     assert token not in exc.value.message
     assert encoded not in exc.value.message
     assert "[redacted]" in exc.value.message
+
+
+def test_push_token_never_in_argv_or_env(monkeypatch):
+    """Security pass 2026-12-24: a concurrent job's untrusted tests
+    polling /proc must find the token in neither the git push cmdline
+    nor its environ. It travels only on the credential-helper pipe."""
+    seen = {}
+
+    class _Ok:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return "", ""
+
+    def fake_popen(argv, **kwargs):
+        seen["argv"] = argv
+        seen["env"] = kwargs["env"]
+        seen["pass_fds"] = kwargs["pass_fds"]
+        return _Ok()
+
+    monkeypatch.setenv("GHOSTCODE_TEST_SECRET", "shh")
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    push_branch("/tmp/x", "ghostcode/x", "https://github.com/o/r.git", TOKEN)
+    assert TOKEN not in " ".join(seen["argv"])
+    assert TOKEN not in seen["env"].values()
+    assert "GHOSTCODE_TEST_SECRET" not in seen["env"]
+    assert "https://github.com/o/r.git" in seen["argv"]
+    assert any("credential.helper=" in a for a in seen["argv"])
+    assert any("core.hooksPath=/dev/null" in a for a in seen["argv"])
+    assert len(seen["pass_fds"]) == 1
+
+
+def test_credential_helper_fd_delivers_token():
+    """The fd channel actually works end to end through real git:
+    credential fill returns the password the helper read from the
+    inherited pipe, with the token in no argv."""
+    import os as _os
+
+    read_fd, write_fd = _os.pipe()
+    proc = subprocess.Popen(
+        ["git", "-c", "credential.helper=",
+         "-c", f"credential.helper=!f() {{ cat /proc/self/fd/{read_fd}; }}; f",
+         "credential", "fill"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        pass_fds=(read_fd,),
+        env=dict(github_pr._GIT_ENV),
+    )
+    _os.close(read_fd)
+    _os.write(write_fd, f"username=x-access-token\npassword={TOKEN}\n".encode())
+    _os.close(write_fd)
+    stdout, _ = proc.communicate("protocol=https\nhost=github.com\n\n")
+    assert proc.returncode == 0
+    assert f"password={TOKEN}" in stdout
+
+
+def test_git_state_snapshot_restores_tampering(origin, tmp_path):
+    """Test code that rewrites .git/config (insteadOf redirect) or
+    plants commondir/alternates gets undone before the push; a HEAD
+    moved to another commit refuses the push outright."""
+    dest = str(tmp_path / "clone")
+    _clone(f"file://{origin}", dest)
+    create_delete_commit(dest, [{"path": "dead.py", "loc": 1}], "ghostcode/t")
+    state = github_pr.snapshot_git_state(dest)
+    config = Path(dest) / ".git" / "config"
+    original = config.read_bytes()
+    config.write_text(
+        original.decode()
+        + '[url "https://attacker.example/"]\n\tinsteadOf = https://github.com/\n'
+    )
+    (Path(dest) / ".git" / "commondir").write_text("/tmp/evil\n")
+    github_pr.restore_git_state(dest, state)
+    assert config.read_bytes() == original
+    assert not (Path(dest) / ".git" / "commondir").exists()
+
+    ref = Path(dest) / ".git" / "refs" / "heads" / "ghostcode" / "t"
+    ref.write_text("0" * 40 + "\n")
+    with pytest.raises(GitError):
+        github_pr.restore_git_state(dest, state)

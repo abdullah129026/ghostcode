@@ -120,10 +120,13 @@ def run_pr_job(
             )
         selected = select.select_files(analysis.report, requested)
         branch = f"ghostcode/safe-delete-{job.id[:8]}"
-        authed = github_pr.authed_clone_url(analysis.repo_url, token)
         with tempfile.TemporaryDirectory(prefix="ghostcode-pr-") as tmp:
             github_pr.clone_repo(analysis.repo_url, tmp)
             github_pr.create_delete_commit(tmp, selected, branch)
+            # Untrusted tests run next, as their own UID in the image.
+            # Snapshot .git state first so config/HEAD tampering by
+            # test code is undone before the token-bearing push.
+            git_state = github_pr.snapshot_git_state(tmp)
             passed, summary, _tail = sandbox.run_tests(tmp)
             job.test_summary = summary
             if not passed:
@@ -131,7 +134,8 @@ def run_pr_job(
                     "tests_failed",
                     f"sandbox: {summary}, the PR was not opened",
                 )
-            github_pr.push_branch(tmp, branch, authed, token)
+            github_pr.restore_git_state(tmp, git_state)
+            github_pr.push_branch(tmp, branch, analysis.repo_url, token)
         job.pr_url = github_pr.open_pull_request(
             token, analysis.repo, branch, selected, summary
         )
