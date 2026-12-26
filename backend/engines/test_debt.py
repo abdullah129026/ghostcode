@@ -122,3 +122,22 @@ def test_duplicate_bodies_skips_missing_sources_and_non_functions():
     assert len(groups) == 1
     assert {(m["path"], m["name"]) for m in groups[0]} == {
         ("mixed.py", "clone"), ("other.py", "clone")}
+
+
+def test_circular_imports_caps_enumeration_on_dense_graph():
+    """A dense import graph has astronomically many simple cycles.
+    Enumeration must stop at the report cap instead of materializing
+    every cycle first (the Django-scale OOM: report stage, not core)."""
+    import networkx as nx
+
+    graph = nx.DiGraph()
+    names = [f"f{i}.py" for i in range(12)]
+    for name in names:
+        graph.add_node(name, kind="file", path=name)
+    for src in names:
+        for dst in names:
+            if src != dst:
+                graph.add_edge(src, dst, type="imports_resolved")
+    result = circular_imports(graph)
+    assert len(result["cycles"]) == 25
+    assert result["truncated"] is True

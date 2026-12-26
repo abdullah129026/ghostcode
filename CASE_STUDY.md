@@ -110,7 +110,18 @@ Documented, not hidden:
   fixtures under backend/ingest/fixtures/ (`py_receivers`,
   `js_receivers`), asserting the exact ghost sets including the two
   controls that must stay unresolved; the py_app and js_app ghost
-  sets are unchanged.
+  sets are unchanged. Self-attribute receivers also resolve:
+  `self.store = Store()` (or an annotated constructor parameter
+  stored on `self`) makes `self.store.create()` chase to
+  Store.create, while a lowercase factory stored on `self` records
+  no type. Framework-loaded convention directories (`static/`,
+  `locale/`, `migrations/`, `templatetags/`,
+  `management/commands/`) are entry points, file and symbols alike,
+  and Python `__all__` names count as declared public API. The
+  report stage is capped at large-repo scale: circular-import
+  enumeration stops at the report cap instead of materializing
+  every cycle, and quoted-name evidence for confidence scoring is
+  extracted once into a set instead of a regex scan per ghost.
 - React lifecycle methods (`render`, `getDerivedStateFromError`) now
   resolve since v2 item 2 slice 1: a method in the React lifecycle
   set is live when its class extends `React.Component` /

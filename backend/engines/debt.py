@@ -11,6 +11,7 @@ Three checks, each cheap and each tuned for a low false-positive bar:
 """
 
 import hashlib
+import itertools
 
 import networkx as nx
 
@@ -29,16 +30,23 @@ def circular_imports(graph):
             continue
         if graph.nodes[src].get("kind") == "file" and graph.nodes[dst].get("kind") == "file":
             files.add_edge(src, dst)
+    # Cap enumeration during iteration, not after: a dense import graph
+    # has more simple cycles than memory (Django-scale report OOM).
+    # One extra cycle past the cap is enough to know it truncated.
+    # ponytail: the reported cycles are the first ones enumerated, not
+    # the globally smallest; sorting the capped set keeps output stable
+    # for a given graph. SCC-based reporting if order ever matters.
     cycles = []
-    for cycle in nx.simple_cycles(files):
+    for cycle in itertools.islice(nx.simple_cycles(files),
+                                  MAX_REPORTED_CYCLES + 1):
         # Rotate so the smallest path starts the cycle, then sort cycles:
         # the same logical cycle always prints the same way.
         paths = [graph.nodes[n]["path"] for n in cycle]
         i = paths.index(min(paths))
         cycles.append(paths[i:] + paths[:i])
-    cycles.sort()
     truncated = len(cycles) > MAX_REPORTED_CYCLES
-    return {"cycles": cycles[:MAX_REPORTED_CYCLES], "truncated": truncated}
+    cycles = sorted(cycles[:MAX_REPORTED_CYCLES])
+    return {"cycles": cycles, "truncated": truncated}
 
 
 def _normalized_body(source, lineno, end_lineno):

@@ -17,6 +17,12 @@ Entry rules (v1, app-oriented; tuned against real repos on Day 7):
 - Any language: a file that defines nothing but calls things is run,
   not imported. Kept tight on purpose: a constants file with no calls
   stays flaggable.
+- Framework-loaded convention dirs (Django and friends): files under
+  `static/`, `locale/`, `migrations/`, `templatetags/`, and
+  `management/commands/` are loaded by the framework/browser by path,
+  never imported by name, so neither the file nor its symbols ghost.
+- Python `__all__` names are the module's public API: live even when
+  no importer in the repo names them.
 """
 
 import os
@@ -111,6 +117,21 @@ def _is_test_file(path):
             or ".test." in stem or ".spec." in stem)
 
 
+# Dirs whose contents a framework loads by path convention, never by
+# import name (Django: static assets served to the browser, locale
+# catalogs, migrations run by the migrator, template tag libraries
+# loaded by {% load %}, management commands run by manage.py).
+_FRAMEWORK_DIRNAMES = {"static", "locale", "migrations", "templatetags"}
+
+
+def _is_framework_loaded(path):
+    parts = _parts(path)
+    if any(part in _FRAMEWORK_DIRNAMES for part in parts[:-1]):
+        return True
+    return any(parts[i:i + 2] == ["management", "commands"]
+               for i in range(len(parts) - 2))
+
+
 def entry_files(records):
     """Repo-relative paths that are program entry points, never ghosts."""
     entries = set()
@@ -124,6 +145,10 @@ def entry_files(records):
             entries.add(path)
         elif _is_test_file(path):
             # The test runner invokes these; no static call edge exists.
+            entries.add(path)
+        elif _is_framework_loaded(path):
+            # Loaded by path convention (migrations, templatetags,
+            # management commands, static, locale); no import edge.
             entries.add(path)
         elif language in ("javascript", "typescript", "tsx") and (
                 (len(_parts(path)) == 1 and base in _JS_ROOT_ENTRIES)
@@ -172,6 +197,18 @@ def live_symbols(records, graph):
         elif path in tests:
             # Test functions are discovered by the runner, not called
             # in code; without this every test would be a ghost.
+            live.update(ids)
+        elif _is_framework_loaded(path):
+            # Framework-loaded by path (migrations, templatetags,
+            # management commands, static, locale): the framework
+            # invokes these, no static call edge points at them.
+            live.update(ids)
+        elif (by_path.get(path, {}).get("language") == "python"
+              and name in by_path.get(path, {}).get("exports", ())):
+            # __all__ is the module's declared public API; consumers
+            # outside the repo import these by name. (Python exports
+            # only ever come from __all__; JS exports stay flaggable
+            # unused-export detection.)
             live.update(ids)
         elif any(graph.nodes[sid].get("decorated") for sid in ids):
             # A decorator is explicit framework/tooling registration

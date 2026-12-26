@@ -153,7 +153,15 @@ def _record_receiver_type(receiver_types, name, type_node):
 def _record_receiver_text(receiver_types, name, text):
     if name is None or name.type != "identifier" or not text:
         return
-    seen = receiver_types.setdefault(_text(name), [])
+    _record_receiver_key(receiver_types, _text(name), text)
+
+
+def _record_receiver_key(receiver_types, key, text):
+    """Record a receiver type under a plain key: a variable name, or
+    an attribute receiver like `self.store`."""
+    if not key or not text:
+        return
+    seen = receiver_types.setdefault(key, [])
     if text not in seen:
         seen.append(text)
 
@@ -177,6 +185,9 @@ def _record_assignment_receiver(receiver_types, node):
     if right is not None and right.type == "assignment":
         _record_assignment_receiver(receiver_types, right)
         right = right.child_by_field_name("right")
+    if left is not None and left.type == "attribute":
+        _record_self_assignment(receiver_types, node, left, right)
+        return
     if left is None or left.type != "identifier":
         return
     if right is None or right.type != "call":
@@ -186,6 +197,56 @@ def _record_assignment_receiver(receiver_types, node):
         return
     _record_receiver_text(receiver_types, left,
                           _constructor_type(_text(func)))
+
+
+def _record_self_assignment(receiver_types, node, left, right):
+    """`self.store = Store()` / `self.store = store` (annotated param):
+    record the attribute receiver's type under `self.store`, so the
+    resolver can chase self.store.create() to Store.create. A
+    lowercase factory on the right records nothing, same as plain
+    assignment receivers.
+    # ponytail: the param-copy form only sees annotations recorded
+    # earlier in the file walk (constructor params qualify); an
+    # annotation in a later method would be missed.
+    """
+    obj = left.child_by_field_name("object")
+    attr = left.child_by_field_name("attribute")
+    if obj is None or attr is None or _text(obj) != "self":
+        return
+    key = "self." + _text(attr)
+    type_node = node.child_by_field_name("type")
+    if type_node is not None:
+        _record_receiver_key(receiver_types, key, _type_text(type_node))
+    if right is None:
+        return
+    if right.type == "call":
+        func = right.child_by_field_name("function")
+        if func is not None:
+            _record_receiver_key(receiver_types, key,
+                                 _constructor_type(_text(func)))
+    elif right.type == "identifier":
+        for type_text in receiver_types.get(_text(right), ()):
+            _record_receiver_key(receiver_types, key, type_text)
+
+
+def _py_all_names(node):
+    """Names in a `__all__ = [...]` / `__all__ += (...)` literal: the
+    module's declared public API, recorded as its exports."""
+    left = node.child_by_field_name("left")
+    right = node.child_by_field_name("right")
+    if left is None or _text(left) != "__all__" or right is None:
+        return []
+    if right.type not in ("list", "tuple", "set"):
+        return []
+    names = []
+    for child in right.children:
+        if child.type != "string":
+            continue
+        content = next((c for c in child.children
+                        if c.type == "string_content"), None)
+        if content is not None:
+            names.append(_text(content))
+    return names
 
 
 def _extract_python(root):
@@ -211,13 +272,31 @@ def _extract_python(root):
                                    _end_lineno(node), parent,
                                    decorated=decorated)
             )
-        elif node.type == "assignment":
+        elif node.type in ("assignment", "augmented_assignment"):
+            # `__all__ = [...]`: the declared public API surface.
+            for name in _py_all_names(node):
+                if name not in exports:
+                    exports.append(name)
+            if node.type != "assignment":
+                continue
             # `store: Store = Store()`: the annotated receiver's type,
             # so the resolver can chase store.create() to Store.create.
             _record_receiver_type(receiver_types,
                                   node.child_by_field_name("left"),
                                   node.child_by_field_name("type"))
-            # `store = Store()`: the constructed receiver's type.
+            # Class-body `store: Store` annotates self.store too.
+            left = node.child_by_field_name("left")
+            type_node = node.child_by_field_name("type")
+            if (left is not None and left.type == "identifier"
+                    and type_node is not None
+                    and _enclosing_class(ancestors)
+                    and not any(a.type == "function_definition"
+                                for a in ancestors)):
+                _record_receiver_key(receiver_types,
+                                     "self." + _text(left),
+                                     _type_text(type_node))
+            # `store = Store()` / `self.store = Store()`: constructed
+            # receiver types.
             _record_assignment_receiver(receiver_types, node)
         elif node.type == "typed_parameter":
             # `def make(store: Store)`: the parameter's annotation.

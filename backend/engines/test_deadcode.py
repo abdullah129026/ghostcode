@@ -112,3 +112,40 @@ def test_stacked_penalties_drop_symbol_to_high_risk(tmp_path):
     assert "string literal" in reasons
     assert "wildcard" in reasons
     assert "dynamic dispatch" in reasons
+
+
+def test_quoted_identifier_variants_ding_confidence(tmp_path):
+    """A ghost name inside a quoted dotted path or sentence still
+    counts as a stringly-typed reference; a longer identifier that
+    merely contains the name does not."""
+    records, graph, ghosts, sources = _repo(
+        tmp_path, {"main.py": MAIN + '\nhandler = "handlers.gone"\n'}
+    )
+    scored = score_ghosts(ghosts, records, sources)
+    sym = next(g for g in scored if g["ghost_kind"] == "symbol")
+    assert sym["confidence"] == 0.65
+
+    records, graph, ghosts, sources = _repo(
+        tmp_path, {"main.py": MAIN + '\nhandler = "goneaway"\n'}
+    )
+    scored = score_ghosts(ghosts, records, sources)
+    sym = next(g for g in scored if g["ghost_kind"] == "symbol")
+    assert sym["confidence"] == 0.90
+
+
+def test_scoring_many_ghosts_over_large_repo_stays_cheap():
+    """Django scale: thousands of symbol ghosts over megabytes of
+    source. Quoted names are extracted once, so scoring is a set
+    lookup per ghost, not a regex scan of the whole repo per ghost."""
+    ghosts = {
+        "files": [],
+        "symbols": [
+            {"path": "dead.py", "name": f"ghost_{i}",
+             "reason": "no incoming calls or named imports"}
+            for i in range(5000)
+        ],
+    }
+    sources = {"big.py": b"x = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n" * 100000}
+    scored = score_ghosts(ghosts, [], sources)
+    assert len(scored) == 5000
+    assert all(g["confidence"] == 0.90 for g in scored)

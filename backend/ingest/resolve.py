@@ -437,11 +437,16 @@ def _resolve_call(root, by_path, record, named, default, namespace,
         # flagged as dead kills trust.
         return [(record["path"], "method", name)]
     base = receiver.split(".")[0]
-    hits = _resolve_annotated_receiver(root, by_path, record, named,
-                                       namespace, base, name, source_roots,
-                                       workspaces)
-    if hits:
-        return hits
+    # Attribute receivers recorded whole (`self.store = Store()` ->
+    # receiver_types["self.store"]) resolve before the base name, so
+    # self.store.create() chases to Store.create. Longer chains
+    # (app.state.x.allow()) have no recorded key and stay open.
+    for key in (receiver, base):
+        hits = _resolve_annotated_receiver(root, by_path, record, named,
+                                           namespace, key, name,
+                                           source_roots, workspaces)
+        if hits:
+            return hits
     if base in namespace:
         hit = _resolve_name(root, by_path, namespace[base], name, set(),
                             source_roots, workspaces)

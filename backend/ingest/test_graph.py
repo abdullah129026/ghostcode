@@ -1308,3 +1308,100 @@ def test_js_class_instantiated_with_new_is_not_a_ghost(tmp_path):
                   for s in report["symbols"]}
     assert ("main.js", "App") not in sym_ghosts
     assert ("main.js", "Unused") in sym_ghosts
+
+
+def _ghost_sets(tmp_path):
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    report = detect_ghosts(records, graph)
+    files = {_norm_path(f["path"]) for f in report["files"]}
+    symbols = {(_norm_path(s["path"]), s["name"]) for s in report["symbols"]}
+    return files, symbols
+
+
+def test_framework_loaded_dirs_are_entry_points(tmp_path):
+    """Django-style convention dirs are loaded by the framework, never
+    imported by name: static/, locale/, migrations/,
+    management/commands/, templatetags/. Neither the files nor their
+    symbols are ghosts; a plain unused module still is."""
+    _write = lambda rel, text: (
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True),
+        (tmp_path / rel).write_text(text))
+    _write("app/static/widget.js", "function widgetInit() { return 1; }\n")
+    _write("app/locale/messages.py", "def translate_thing():\n    return 1\n")
+    _write("app/migrations/0001_initial.py",
+           "class Migration:\n    def forwards(self):\n        return 1\n")
+    _write("app/management/commands/cleanup.py",
+           "class Command:\n    def handle(self):\n        return 1\n")
+    _write("app/templatetags/filters.py",
+           "def shout(value):\n    return value.upper()\n")
+    _write("app/regular.py", "def unused_regular():\n    return 1\n")
+    files, symbols = _ghost_sets(tmp_path)
+    for rel in ("app/static/widget.js", "app/locale/messages.py",
+                "app/migrations/0001_initial.py",
+                "app/management/commands/cleanup.py",
+                "app/templatetags/filters.py"):
+        assert rel not in files, rel
+        assert all(path != rel for path, _name in symbols), rel
+    assert "app/regular.py" in files
+    assert ("app/regular.py", "unused_regular") in symbols
+
+
+def test_python_all_names_are_public_api_not_ghosts(tmp_path):
+    """Names listed in __all__ are the module's public API surface:
+    live even with no importer in the repo. Unlisted defs stay ghosts."""
+    (tmp_path / "api.py").write_text(
+        '__all__ = ["public_fn"]\n'
+        '__all__ += ("also_public",)\n'
+        "\n"
+        "def public_fn():\n    return 1\n"
+        "def also_public():\n    return 2\n"
+        "def private_fn():\n    return 3\n")
+    _files, symbols = _ghost_sets(tmp_path)
+    assert ("api.py", "public_fn") not in symbols
+    assert ("api.py", "also_public") not in symbols
+    assert ("api.py", "private_fn") in symbols
+
+
+def test_self_attribute_receiver_keeps_imported_method_live(tmp_path):
+    """`self.store = Store()` in __init__, then `self.store.create()`:
+    the attribute receiver resolves to Store.create in store.py.
+    Same for an annotated constructor parameter stored on self.
+    A lowercase factory stored on self records no type (control)."""
+    (tmp_path / "store.py").write_text(
+        "class Store:\n"
+        "    def create(self):\n        return 1\n"
+        "    def delete(self):\n        return 0\n")
+    (tmp_path / "vault.py").write_text(
+        "class Vault:\n"
+        "    def purge(self):\n        return 1\n"
+        "    def keep(self):\n        return 0\n")
+    (tmp_path / "cache.py").write_text(
+        "class Cache:\n"
+        "    def warm(self):\n        return 1\n")
+    (tmp_path / "app.py").write_text(
+        "from store import Store\n"
+        "from vault import Vault\n"
+        "from cache import Cache\n"
+        "\n"
+        "def make_cache():\n    return Cache()\n"
+        "\n"
+        "class Service:\n"
+        "    def __init__(self):\n        self.store = Store()\n"
+        "    def run(self):\n        return self.store.create()\n"
+        "\n"
+        "class Worker:\n"
+        "    def __init__(self, vault: Vault):\n        self.vault = vault\n"
+        "    def run(self):\n        return self.vault.purge()\n"
+        "\n"
+        "class Warmer:\n"
+        "    def __init__(self):\n        self.cache = make_cache()\n"
+        "    def run(self):\n        return self.cache.warm()\n")
+    _files, symbols = _ghost_sets(tmp_path)
+    assert ("store.py", "create") not in symbols
+    assert ("store.py", "delete") in symbols
+    assert ("vault.py", "purge") not in symbols
+    assert ("vault.py", "keep") in symbols
+    assert ("cache.py", "warm") in symbols
