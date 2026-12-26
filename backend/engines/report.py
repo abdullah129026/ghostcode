@@ -97,7 +97,8 @@ def _export_graph(graph, records, ghost_paths):
 
 
 def build_report(records, graph, sources, repo_label="local",
-                 previous_report=None, workspaces=None, history=None):
+                 previous_report=None, workspaces=None, history=None,
+                 root=None):
     """Assemble the full analysis report from pipeline outputs.
 
     previous_report, when given, is the last report for the same repo:
@@ -112,7 +113,7 @@ def build_report(records, graph, sources, repo_label="local",
     Detection only for now: resolution still treats the repo as one
     root, so no ghost verdict depends on this list yet.
     """
-    ghosts = detect_ghosts(records, graph)
+    ghosts = detect_ghosts(records, graph, root=root)
     scored = deadcode.score_ghosts(ghosts, records, sources)
     cost_summary = cost.summarize(scored, records, graph, sources)
     debt_report = debt.analyze_debt(records, graph, sources)

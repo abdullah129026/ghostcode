@@ -72,7 +72,7 @@ def run_golden(golden=None, base_dir=BACKEND_DIR):
         records = analyze(root)
         graph = build_graph(records)
         add_resolved_edges(graph, records, root)
-        results.append(score_repo(entry, detect_ghosts(records, graph)))
+        results.append(score_repo(entry, detect_ghosts(records, graph, root=root)))
 
     totals = {}
     for level in ("files", "symbols"):

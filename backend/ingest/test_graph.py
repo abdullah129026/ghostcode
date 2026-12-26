@@ -1574,3 +1574,219 @@ def test_backend_base_py_is_framework_loaded(tmp_path):
     assert ("db/backends/base.py", "StrayBase") in symbols
     assert "other/base.py" in files
     assert ("other/base.py", "OtherBase") in symbols
+
+
+def _write_file(tmp_path, rel, text):
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def test_angular_template_bindings_mark_members_used(tmp_path):
+    """Angular templates bind component members by name: interpolation,
+    property/event bindings, structural directives, and @if/@for
+    control flow all count as uses of the matching local def. A name
+    appearing only as plain template text, and a member the template
+    never names, stay ghosts (controls). Inline templates count too."""
+    _write_file(tmp_path, "widget.component.ts",
+                "import { Component } from '@angular/core'\n"
+                "@Component({selector: 'app-widget',\n"
+                "  templateUrl: './widget.component.html'})\n"
+                "export class WidgetComponent {\n"
+                "  get displayName() { return 'x' }\n"
+                "  onSave() {}\n"
+                "  canEdit() { return true }\n"
+                "  isReady() { return true }\n"
+                "  items() { return [] }\n"
+                "  plainText() {}\n"
+                "  neverBound() {}\n"
+                "}\n")
+    _write_file(tmp_path, "widget.component.html",
+                "<h1>{{ displayName }}</h1>\n"
+                "<button (click)=\"onSave()\" [disabled]=\"!canEdit()\">"
+                "plainText</button>\n"
+                "@if (items().length > 0 && isReady()) { <p>ready</p> }\n"
+                "@for (item of items(); track item.id) "
+                "{ <span>{{ item.name }}</span> }\n")
+    _write_file(tmp_path, "inline.component.ts",
+                "import { Component } from '@angular/core'\n"
+                "@Component({selector: 'app-inline',\n"
+                "  template: '<p>{{ label() }}</p>'})\n"
+                "export class InlineComponent {\n"
+                "  label() { return 'y' }\n"
+                "  unusedInline() {}\n"
+                "}\n")
+    _write_file(tmp_path, "base.component.ts",
+                "export abstract class BaseComponent {\n"
+                "  baseAction() {}\n"
+                "  baseUnused() {}\n"
+                "}\n")
+    _write_file(tmp_path, "child.component.ts",
+                "import { Component } from '@angular/core'\n"
+                "import { BaseComponent } from './base.component'\n"
+                "@Component({selector: 'app-child',\n"
+                "  templateUrl: './child.component.html'})\n"
+                "export class ChildComponent extends BaseComponent<unknown> {}\n")
+    _write_file(tmp_path, "child.component.html",
+                "<button (click)=\"baseAction()\">go</button>\n")
+    _write_file(tmp_path, "main.ts",
+                "import { WidgetComponent } from './widget.component'\n"
+                "import { InlineComponent } from './inline.component'\n"
+                "import { ChildComponent } from './child.component'\n"
+                "console.log(WidgetComponent, InlineComponent, ChildComponent)\n")
+    _files, symbols = _ghost_sets(tmp_path)
+    assert ("base.component.ts", "baseAction") not in symbols
+    assert ("base.component.ts", "baseUnused") in symbols
+    for name in ("displayName", "onSave", "canEdit", "isReady", "items"):
+        assert ("widget.component.ts", name) not in symbols, name
+    assert ("widget.component.ts", "plainText") in symbols
+    assert ("widget.component.ts", "neverBound") in symbols
+    assert ("inline.component.ts", "label") not in symbols
+    assert ("inline.component.ts", "unusedInline") in symbols
+
+
+def test_tsconfig_baseurl_and_paths_aliases_resolve(tmp_path):
+    """tsconfig compilerOptions resolve bare imports: baseUrl makes
+    'src/app/data' land under the config dir, paths patterns map
+    '@app/*' onto real files, and extends inherits both. A module
+    nobody imports stays a ghost file (control)."""
+    _write_file(tmp_path, "ui/tsconfig.json",
+                "{\n"
+                "  // JSONC comments are legal in tsconfig\n"
+                "  \"compilerOptions\": {\n"
+                "    \"baseUrl\": \"./\",\n"
+                "    \"paths\": {\"@app/*\": [\"src/app/*\"],},\n"
+                "  },\n"
+                "}\n")
+    _write_file(tmp_path, "ui/tsconfig.app.json",
+                "{\"extends\": \"./tsconfig.json\"}\n")
+    _write_file(tmp_path, "ui/src/app/data.ts",
+                "export function loadData() { return 1 }\n")
+    _write_file(tmp_path, "ui/src/app/util.ts",
+                "export function formatIt() { return 2 }\n")
+    _write_file(tmp_path, "ui/src/app/orphan.ts",
+                "export function orphanFn() { return 3 }\n")
+    _write_file(tmp_path, "ui/src/main.ts",
+                "import { loadData } from 'src/app/data'\n"
+                "import { formatIt } from '@app/util'\n"
+                "console.log(loadData(), formatIt())\n")
+    files, symbols = _ghost_sets(tmp_path)
+    assert "ui/src/app/data.ts" not in files
+    assert ("ui/src/app/data.ts", "loadData") not in symbols
+    assert "ui/src/app/util.ts" not in files
+    assert ("ui/src/app/util.ts", "formatIt") not in symbols
+    assert "ui/src/app/orphan.ts" in files
+    assert ("ui/src/app/orphan.ts", "orphanFn") in symbols
+
+
+def test_convention_hooks_are_not_ghosts(tmp_path):
+    """Framework-invoked hooks are live: Django Meta inner classes,
+    Angular ng* lifecycle methods, DRF validate_<field> and
+    SerializerMethodField get_<field> hooks, and decorated JS methods
+    (@ViewChild setters). Controls: a top-level Meta class, an
+    ng-prefixed non-lifecycle method, validate_*/get_* without the
+    DRF evidence in the file, and a Python ngOnInit all stay ghosts."""
+    _write_file(tmp_path, "models.py",
+                "class Document:\n"
+                "    class Meta:\n"
+                "        ordering = ['-created']\n"
+                "\n"
+                "class Meta:\n"
+                "    pass\n")
+    _write_file(tmp_path, "serializers.py",
+                "from rest_framework import serializers\n"
+                "\n"
+                "class DocSerializer(serializers.Serializer):\n"
+                "    display = serializers.SerializerMethodField()\n"
+                "    def validate_name(self, value):\n"
+                "        return value\n"
+                "    def get_display(self, obj):\n"
+                "        return str(obj)\n"
+                "    def helper(self):\n"
+                "        return 1\n")
+    _write_file(tmp_path, "plain.py",
+                "class Plain:\n"
+                "    def validate_name(self, value):\n"
+                "        return value\n"
+                "    def get_display(self, obj):\n"
+                "        return str(obj)\n"
+                "    def ngOnInit(self):\n"
+                "        return 1\n")
+    _write_file(tmp_path, "widget.component.ts",
+                "import { Component, ViewChild } from '@angular/core'\n"
+                "@Component({selector: 'app-widget', template: ''})\n"
+                "export class WidgetComponent {\n"
+                "  @ViewChild('img') set pageImage(v: unknown) {}\n"
+                "  ngOnInit() {}\n"
+                "  ngOnDestroy() {}\n"
+                "  ngHelper() {}\n"
+                "}\n")
+    _write_file(tmp_path, "main.ts",
+                "import { WidgetComponent } from './widget.component'\n"
+                "console.log(WidgetComponent)\n")
+    _files, symbols = _ghost_sets(tmp_path)
+    # Inner Meta live, top-level Meta ghost: exactly one Meta symbol
+    # in the report list (the set above would hide a duplicate).
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    metas = [s for s in detect_ghosts(records, graph)["symbols"]
+             if s["name"] == "Meta"]
+    assert len(metas) == 1
+    assert ("serializers.py", "validate_name") not in symbols
+    assert ("serializers.py", "get_display") not in symbols
+    assert ("serializers.py", "helper") in symbols
+    assert ("plain.py", "validate_name") in symbols
+    assert ("plain.py", "get_display") in symbols
+    assert ("plain.py", "ngOnInit") in symbols
+    assert ("widget.component.ts", "pageImage") not in symbols
+    assert ("widget.component.ts", "ngOnInit") not in symbols
+    assert ("widget.component.ts", "ngOnDestroy") not in symbols
+    assert ("widget.component.ts", "ngHelper") in symbols
+
+
+def test_config_named_files_are_entry_points(tmp_path):
+    """Files named by tooling config are entry points: angular.json
+    browser/polyfills/fileReplacements, jest setupFilesAfterEnv, and
+    dotfile tool configs (.prettierrc.js). A file no config names and
+    nothing imports stays a ghost (control)."""
+    _write_file(tmp_path, "ui/angular.json",
+                "{\"projects\": {\"app\": {\"architect\": {\"build\": "
+                "{\"options\": {\"browser\": \"src/main.ts\", "
+                "\"polyfills\": [\"src/polyfills.ts\"]}, "
+                "\"configurations\": {\"e2e\": {\"fileReplacements\": "
+                "[{\"replace\": \"src/environments/environment.ts\", "
+                "\"with\": \"src/environments/environment.e2e.ts\"}]"
+                "}}}}}}}\n")
+    _write_file(tmp_path, "ui/jest.config.js",
+                "module.exports = {\n"
+                "  setupFilesAfterEnv: ['<rootDir>/setup-jest.ts'],\n"
+                "}\n")
+    _write_file(tmp_path, ".prettierrc.js",
+                "module.exports = { semi: false }\n"
+                "function prettierHelper() { return 1 }\n")
+    _write_file(tmp_path, "ui/src/main.ts",
+                "export function boot() { return 1 }\n")
+    _write_file(tmp_path, "ui/src/polyfills.ts",
+                "export function polyfill() { return 1 }\n")
+    _write_file(tmp_path, "ui/src/environments/environment.ts",
+                "export const environment = { prod: false }\n")
+    _write_file(tmp_path, "ui/src/environments/environment.e2e.ts",
+                "export const environment = { prod: false, e2e: true }\n")
+    _write_file(tmp_path, "ui/setup-jest.ts",
+                "export function setupJest() { return 1 }\n")
+    _write_file(tmp_path, "ui/src/orphan.ts",
+                "export function orphanFn() { return 1 }\n")
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    report = detect_ghosts(records, graph, root=root)
+    files = {_norm_path(f["path"]) for f in report["files"]}
+    for rel in ("ui/src/main.ts", "ui/src/polyfills.ts",
+                "ui/src/environments/environment.ts",
+                "ui/src/environments/environment.e2e.ts",
+                "ui/setup-jest.ts", ".prettierrc.js"):
+        assert rel not in files, rel
+    assert "ui/src/orphan.ts" in files

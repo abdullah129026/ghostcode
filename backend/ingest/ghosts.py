@@ -32,12 +32,23 @@ Entry rules (v1, app-oriented; tuned against real repos on Day 7):
   the list: Django does not auto-load it, apps import it explicitly.
 - Python `__all__` names are the module's public API: live even when
   no importer in the repo names them.
+- Convention hooks the framework invokes by name: Django `Meta`
+  inner classes, Angular `ng*` lifecycle methods, DRF
+  `validate_<field>` / SerializerMethodField `get_<field>` hooks
+  (gated on DRF evidence in the file), and decorated JS methods.
+- Files named by tooling config (angular.json entries and
+  fileReplacements, jest/vitest setupFiles, package.json jest
+  setup, dotfile tool configs like `.prettierrc.js`) are entry
+  points when the caller passes the checkout root.
 """
 
+import json
 import os
+import re
 
 from . import schema
 from .graph import file_id
+from .walk import SKIP_DIRS
 
 _TEST_DIRNAMES = {"tests", "test", "__tests__"}
 _JS_ROOT_ENTRIES = {"index.js", "index.jsx", "index.ts", "index.tsx"}
@@ -170,10 +181,160 @@ def _is_convention_entry(path, known_paths):
     return sibling_init in known_paths
 
 
-def entry_files(records):
+# Angular lifecycle hooks: the framework invokes these on component
+# and directive classes, never called by name in user code. The exact
+# set matters: an ng-prefixed helper is not a hook and stays flaggable.
+_ANGULAR_LIFECYCLE_METHODS = {
+    "ngOnChanges", "ngOnInit", "ngDoCheck", "ngAfterContentInit",
+    "ngAfterContentChecked", "ngAfterViewInit", "ngAfterViewChecked",
+    "ngOnDestroy",
+}
+
+# Dotfile tool configs loaded by the tool by name, never imported:
+# .prettierrc.js, .eslintrc.cjs, .babelrc.js, and friends. The
+# *.config.* form is already covered by _is_framework_entry.
+_TOOL_RC_RE = re.compile(
+    r"^\.(prettierrc|eslintrc|babelrc|stylelintrc|lintstagedrc|"
+    r"commitlintrc|remarkrc|markdownlintrc)(\..+)?$")
+
+
+def _is_tool_config(base):
+    name, dot, ext = base.rpartition(".")
+    return bool(_TOOL_RC_RE.match(base)) and (
+        not dot or ext in _JS_EXTENSIONS or name in (
+            ".prettierrc", ".eslintrc", ".babelrc"))
+
+
+def _drf_evidence(record):
+    """(uses_drf, uses_serializer_method_field) from imports and calls.
+
+    The gate that keeps validate_*/get_* hooks honest: the same names
+    in a plain Python file with no DRF in sight stay flaggable.
+    """
+    uses_drf = uses_smf = False
+    for imp in record.get("imports", ()):
+        module = imp.get("module") or ""
+        if module == "rest_framework" or module.startswith(
+                "rest_framework."):
+            uses_drf = True
+        if any(n.get("name") == "SerializerMethodField"
+               for n in imp.get("names", ())):
+            uses_smf = True
+    for call in record.get("calls", ()):
+        if call.get("name") == "SerializerMethodField":
+            uses_smf = True
+    return uses_drf, uses_smf
+
+
+_MAX_CONFIG_BYTES = 1000000
+_MAX_CONFIG_FILES = 100
+_SOURCE_EXTS = (".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
+                ".mts", ".cts")
+_SETUP_FILES_RE = re.compile(
+    r"setupFiles(?:AfterEnv|AfterEach)?\s*:\s*\[([^\]]*)\]", re.S)
+_QUOTED_RE = re.compile(r"""['"]([^'"]+)['"]""")
+
+
+def _config_named_entries(root, known_paths):
+    """Entry paths named by tooling config inside the checkout.
+
+    angular.json string values that name source files (browser,
+    polyfills, fileReplacements replace/with), jest/vitest
+    setupFiles in config files and package.json, resolved relative
+    to the config's directory. Only paths that are real records
+    count, so a config naming a missing file hides nothing. The
+    scan is bounded like the walk: skip dirs, caps on count/size.
+    """
+    entries = set()
+    if not root or not os.path.isdir(root):
+        return entries
+    seen_configs = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for filename in sorted(filenames):
+            is_angular = filename == "angular.json"
+            is_package = filename == "package.json"
+            is_test_config = bool(re.match(
+                r"(jest|vitest)\.config\.(js|cjs|mjs|ts|mts|cts)$",
+                filename))
+            if not (is_angular or is_package or is_test_config):
+                continue
+            seen_configs += 1
+            if seen_configs > _MAX_CONFIG_FILES:
+                return entries
+            abspath = os.path.join(dirpath, filename)
+            config_dir = os.path.relpath(dirpath, root)
+            if config_dir == ".":
+                config_dir = ""
+            try:
+                if os.path.getsize(abspath) > _MAX_CONFIG_BYTES:
+                    continue
+                with open(abspath, encoding="utf-8",
+                          errors="replace") as handle:
+                    text = handle.read()
+            except OSError:
+                continue
+            named = []
+            if is_angular:
+                try:
+                    named = _json_strings(json.loads(text))
+                except ValueError:
+                    named = []
+            elif is_package:
+                try:
+                    jest = json.loads(text).get("jest") or {}
+                except (ValueError, AttributeError):
+                    jest = {}
+                for key in ("setupFiles", "setupFilesAfterEnv",
+                            "setupFilesAfterEach"):
+                    value = jest.get(key) if isinstance(jest, dict) \
+                        else None
+                    if isinstance(value, list):
+                        named.extend(v for v in value
+                                     if isinstance(v, str))
+            else:
+                for block in _SETUP_FILES_RE.findall(text):
+                    named.extend(_QUOTED_RE.findall(block))
+            for name in named:
+                for candidate in _config_candidates(config_dir, name):
+                    if candidate in known_paths:
+                        entries.add(candidate)
+    return entries
+
+
+def _json_strings(value):
+    """Every string in a parsed JSON value, recursively."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [s for item in value for s in _json_strings(item)]
+    if isinstance(value, dict):
+        return [s for item in value.values() for s in _json_strings(item)]
+    return []
+
+
+def _config_candidates(config_dir, name):
+    """Repo-relative source paths a config string could name."""
+    name = name.replace("<rootDir>/", "").replace("<rootDir>", ".")
+    if not name.endswith(_SOURCE_EXTS):
+        # A setup file may omit its extension; probe the JS set.
+        if "/" not in name and "." in name.rsplit("/", 1)[-1]:
+            return []
+        return [_norm_config_path(config_dir, name + ext)
+                for ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")]
+    return [_norm_config_path(config_dir, name)]
+
+
+def _norm_config_path(config_dir, name):
+    joined = os.path.normpath(os.path.join(config_dir, name))
+    return joined.replace(os.sep, "/")
+
+
+def entry_files(records, root=None):
     """Repo-relative paths that are program entry points, never ghosts."""
     entries = set()
     known_paths = {r["path"] for r in records}
+    entries.update(_config_named_entries(root, known_paths))
     for record in records:
         path = record["path"]
         base = _parts(path)[-1]
@@ -195,19 +356,20 @@ def entry_files(records):
             entries.add(path)
         elif language in ("javascript", "typescript", "tsx") and (
                 (len(_parts(path)) == 1 and base in _JS_ROOT_ENTRIES)
-                or _is_framework_entry(base)):
+                or _is_framework_entry(base) or _is_tool_config(base)):
             entries.add(path)
         elif not record["defs"] and record["calls"]:
             entries.add(path)
     return entries
 
 
-def live_symbols(records, graph):
+def live_symbols(records, graph, root=None):
     """Symbol node ids that are live regardless of incoming edges."""
     index = graph.graph.get("symbol_index", {})
     by_path = {r["path"]: r for r in records}
     tests = {path for path in by_path if _is_test_file(path)}
-    entries = entry_files(records)
+    entries = entry_files(records, root)
+    config_entries = _config_named_entries(root, set(by_path))
     react_components = _react_component_classes(records)
     live = set()
     for (path, _kind, name), ids in index.items():
@@ -236,6 +398,33 @@ def live_symbols(records, graph):
             # call edge ever points at them. The filename check keeps
             # the rule tight: a `rewrites` method anywhere else, and
             # any other method in the config, stay flaggable.
+            live.update(ids)
+        elif (_kind == "class" and name == "Meta"
+              and by_path.get(path, {}).get("language") == "python"):
+            # Django/DRF read the inner Meta class by convention;
+            # nothing imports it. Per node: a top-level class named
+            # Meta is not a convention and stays flaggable.
+            live.update(sid for sid in ids
+                        if graph.nodes[sid].get("parent"))
+        elif (_kind == "method" and name in _ANGULAR_LIFECYCLE_METHODS
+              and by_path.get(path, {}).get("language")
+              in ("javascript", "typescript", "tsx")):
+            # Angular invokes lifecycle hooks on components and
+            # directives; no static call edge points at them. The
+            # exact-name set and language check keep an ng-prefixed
+            # helper, and a Python ngOnInit, flaggable.
+            live.update(ids)
+        elif (_kind == "method" and name.startswith("validate_")
+              and _drf_evidence(by_path.get(path, {}))[0]):
+            # DRF calls validate_<field> during serializer
+            # validation. Gated on a rest_framework import in the
+            # file: the same name in plain Python stays flaggable.
+            live.update(ids)
+        elif (_kind == "method" and name.startswith("get_")
+              and _drf_evidence(by_path.get(path, {}))[1]):
+            # SerializerMethodField reads get_<field> by convention.
+            # Gated on SerializerMethodField evidence in the file, so
+            # an ordinary get_* helper elsewhere stays flaggable.
             live.update(ids)
         elif path in tests:
             # Test functions are discovered by the runner, not called
@@ -268,6 +457,11 @@ def live_symbols(records, graph):
             # Type declarations are erased at compile time; never dead
             # code in the P&L sense.
             live.update(ids)
+        elif path in config_entries:
+            # Named by tooling config (angular.json, jest setup):
+            # the tool loads and runs this file; its symbols are
+            # invoked by that loading, not by an import or call.
+            live.update(ids)
         elif (path in entries
               and by_path.get(path, {}).get("default_export") == name):
             # Framework-invoked entry exports (Next.js pages/layouts):
@@ -276,10 +470,15 @@ def live_symbols(records, graph):
     return live
 
 
-def detect_ghosts(records, graph):
-    """Return the versioned ghost report for a resolved graph."""
-    entries = entry_files(records)
-    live = live_symbols(records, graph)
+def detect_ghosts(records, graph, root=None):
+    """Return the versioned ghost report for a resolved graph.
+
+    root, when given, is the checkout the records came from: tooling
+    config inside it (angular.json, jest setup) names entry points
+    no import ever points at.
+    """
+    entries = entry_files(records, root)
+    live = live_symbols(records, graph, root)
     files, symbols = [], []
     for record in records:
         if record["path"] in entries:

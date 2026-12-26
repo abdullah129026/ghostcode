@@ -135,7 +135,25 @@ Documented, not hidden:
   stay flaggable so unused-export detection keeps working.
   `tests.py` is a test entry point like `test_*.py`, and
   `backends/<name>/base.py` is framework-loaded when a settings
-  string names the backend package.
+  string names the backend package. Angular template bindings
+  (interpolation, property/event/structural bindings, `@if`/`@for`
+  control flow, inline or via `templateUrl`) count as uses of the
+  component members they name, including members inherited from a
+  base class whose subclass shares the template; plain template
+  text naming a member does not. tsconfig `compilerOptions`
+  `baseUrl` and `paths` aliases resolve bare imports (JSONC and
+  `extends` included, ancestor configs only, every candidate probed
+  on disk). Convention hooks are live: Django `Meta` inner classes,
+  Angular `ng*` lifecycle methods, DRF `validate_<field>` and
+  SerializerMethodField `get_<field>` hooks gated on DRF evidence
+  in the file, and decorated JS methods. Files named by tooling
+  config (`angular.json` entries and fileReplacements, jest/vitest
+  `setupFiles`, dotfile configs like `.prettierrc.js`) are entry
+  points. On Paperless-ngx these took ghost files from 17 to 0 and
+  ghost symbols from 696 to 197; a hand-judged random 30 of the
+  remainder was 29 false positives (getter property access,
+  base-class dispatch, interface hooks, untyped receivers) and 1
+  true positive.
 - React lifecycle methods (`render`, `getDerivedStateFromError`) now
   resolve since v2 item 2 slice 1: a method in the React lifecycle
   set is live when its class extends `React.Component` /
@@ -161,8 +179,8 @@ Documented, not hidden:
   by the `js_monorepo` fixture repo (two packages, cross-package
   imports by name and subpath, zero cross-package false ghosts,
   unused exports in each package still flagged). Still open:
-  exports subpath patterns and tsconfig path aliases beyond the
-  `@/` default.
+  exports subpath patterns. tsconfig `baseUrl`/`paths` aliases
+  resolve since the Paperless-ngx precision pass above.
 
 ## The takeaway
 

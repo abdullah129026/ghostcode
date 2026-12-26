@@ -4,12 +4,12 @@ The schema version is bumped whenever a field is added, renamed, or
 removed, so old reports and the dashboard can keep reading what they know.
 """
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 def file_record(path, language, loc, imports, defs, exports, calls,
                has_main_guard=False, default_export=None, receiver_types=None,
-               dotted_strings=()):
+               dotted_strings=(), template_url=None, template_refs=()):
     return {
         "path": path,
         "language": language,
@@ -34,6 +34,13 @@ def file_record(path, language, loc, imports, defs, exports, calls,
         # URLconfs, and app configs by these strings, never by import.
         # The resolver only honors ones that resolve to a real repo file.
         "dotted_strings": list(dotted_strings),
+        # Angular component template, added in schema 7: the
+        # templateUrl path as written (resolved against the component
+        # file by the resolver, which reads the .html), and the member
+        # names an inline `template:` string binds. Template bindings
+        # are uses of component members no import or call names.
+        "template_url": template_url,
+        "template_refs": list(template_refs),
     }
 
 

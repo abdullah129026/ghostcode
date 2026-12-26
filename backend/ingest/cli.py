@@ -78,11 +78,12 @@ def main(argv=None):
         payload = build_report(records, graph, sources,
                                repo_label=args.repo,
                                previous_report=previous,
-                               workspaces=detect_workspaces(args.repo))
+                               workspaces=detect_workspaces(args.repo),
+                               root=args.repo)
     elif args.ghosts:
         graph = build_graph(records)
         add_resolved_edges(graph, records, args.repo)
-        payload = detect_ghosts(records, graph)
+        payload = detect_ghosts(records, graph, root=args.repo)
     elif args.symbols:
         payload = {"schema": schema.SCHEMA_VERSION, "files": records}
     else:

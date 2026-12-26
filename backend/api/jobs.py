@@ -177,6 +177,7 @@ def _run_pipeline(root: str, label: str, previous_report=None,
         previous_report=previous_report,
         workspaces=detect_workspaces(root),
         history=history,
+        root=root,
     )
 
 

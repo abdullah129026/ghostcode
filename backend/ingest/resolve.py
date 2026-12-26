@@ -9,9 +9,12 @@ live. A missed ghost is a shrug; a ghost that was actually live kills
 trust in the whole report.
 """
 
+import json
 import os
 import re
 
+from .extract import template_identifiers
+from .walk import SKIP_DIRS
 from .workspaces import workspace_map
 
 _JS_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
@@ -45,7 +48,7 @@ def _source_roots(records):
 
 
 def resolve_module(root, from_path, language, specifier, source_roots=(),
-                   workspaces=None):
+                   workspaces=None, aliases=None):
     """Repo-relative paths a module specifier could point at (maybe none).
 
     Unresolvable specifiers (stdlib, node_modules, typos) return [] and
@@ -55,7 +58,8 @@ def resolve_module(root, from_path, language, specifier, source_roots=(),
         return []
     if language == "python":
         return _resolve_python(root, from_path, specifier, source_roots)
-    return _resolve_js(root, from_path, specifier, workspaces)
+    return _resolve_js(root, from_path, specifier, workspaces,
+                       aliases)
 
 
 def _resolve_python(root, from_path, specifier, source_roots):
@@ -82,16 +86,25 @@ def _resolve_python(root, from_path, specifier, source_roots):
     return found
 
 
-def _resolve_js(root, from_path, specifier, workspaces=None):
+def _resolve_js(root, from_path, specifier, workspaces=None,
+                aliases=None):
+    if specifier.startswith("."):
+        base = _norm(os.path.join(os.path.dirname(from_path), specifier))
+        return _probe_js_base(root, base)
+    # Bare specifier: tsconfig paths/baseUrl first (the compiler's own
+    # mapping), then a workspace package imported by name, then the
+    # @/ ancestor-walk default. Anything else is node_modules or a
+    # builtin and stays external. Every probe requires a real file,
+    # so a mapping that points nowhere hides nothing.
+    hits = _resolve_tsconfig_alias(root, from_path, specifier, aliases)
+    if hits:
+        return hits
+    hits = _resolve_workspace(root, specifier, workspaces)
+    if hits:
+        return hits
     if specifier.startswith("@/"):
         return _resolve_at_alias(root, from_path, specifier[2:])
-    if not specifier.startswith("."):
-        # Bare specifier: a workspace package imported by name resolves
-        # inside that package; anything else is node_modules or a
-        # builtin and stays external.
-        return _resolve_workspace(root, specifier, workspaces)
-    base = _norm(os.path.join(os.path.dirname(from_path), specifier))
-    return _probe_js_base(root, base)
+    return []
 
 
 def _resolve_workspace(root, specifier, workspaces=None):
@@ -164,11 +177,9 @@ def _resolve_at_alias(root, from_path, rest):
 
     Tries the importing file's ancestor directories nearest-first, so
     `@/lib/format` from `frontend/components/X.tsx` lands on
-    `frontend/lib/format.ts` without parsing tsconfig files.
+    `frontend/lib/format.ts`. Fallback only: a tsconfig paths mapping
+    for `@/*` wins when one exists.
     """
-    # ponytail: ancestor walk instead of parsing compilerOptions.paths;
-    # only the `@/* -> ./*` default mapping is honored. Parse tsconfig
-    # paths if a repo ever needs a custom alias.
     directory = os.path.dirname(from_path)
     while True:
         hit = _probe_js_base(root, _norm(os.path.join(directory, rest)))
@@ -180,16 +191,196 @@ def _resolve_at_alias(root, from_path, rest):
         directory = parent
 
 
+# ---------------------------------------------------------------------------
+# tsconfig aliases: compilerOptions.baseUrl + paths, with extends
+# ---------------------------------------------------------------------------
+
+_MAX_TSCONFIG_BYTES = 1000000
+_MAX_TSCONFIGS = 50
+
+
+def _strip_jsonc(text):
+    """JSONC -> JSON text: drop // and /* */ comments and trailing
+    commas, respecting string literals. tsconfig files are JSONC."""
+    out, i, in_string = [], 0, False
+    while i < len(text):
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < len(text):
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+        elif ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = len(text) if end < 0 else end + 2
+        else:
+            out.append(ch)
+            i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def _read_tsconfig(abspath):
+    try:
+        if os.path.getsize(abspath) > _MAX_TSCONFIG_BYTES:
+            return None
+        with open(abspath, encoding="utf-8") as handle:
+            data = json.loads(_strip_jsonc(handle.read()))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _tsconfig_options(root, relpath, seen):
+    """Effective (base_url_dir, paths) for one tsconfig, extends merged.
+
+    base_url_dir is repo-relative ("" for the root) or None when no
+    baseUrl is declared anywhere in the chain. paths maps a pattern
+    to [(target, origin_dir)]: targets stay relative to the config
+    that declared them, per the TS spec. A malformed or escaping
+    config contributes nothing; analysis never fails on config.
+    """
+    if relpath in seen:
+        return None, {}
+    seen = seen | {relpath}
+    data = _read_tsconfig(os.path.join(root, relpath))
+    if data is None:
+        return None, {}
+    directory = os.path.dirname(relpath)
+    base_url_dir, paths = None, {}
+    extends = data.get("extends")
+    if isinstance(extends, str):
+        extends = [extends]
+    if isinstance(extends, list):
+        for parent in extends:
+            if not isinstance(parent, str) or not parent.startswith("."):
+                continue  # package extends: not read, stays external
+            parent_rel = _norm(os.path.join(directory, parent))
+            if not parent_rel.endswith(".json"):
+                parent_rel += ".json"
+            if parent_rel.startswith(".." + os.sep):
+                continue
+            parent_base, parent_paths = _tsconfig_options(
+                root, parent_rel, seen)
+            if parent_base is not None:
+                base_url_dir = parent_base
+            paths.update(parent_paths)
+    options = data.get("compilerOptions")
+    if isinstance(options, dict):
+        base_url = options.get("baseUrl")
+        if isinstance(base_url, str):
+            joined = _norm(os.path.join(directory, base_url))
+            if not joined.startswith(".." + os.sep):
+                base_url_dir = "" if joined == "." else joined
+        declared = options.get("paths")
+        if isinstance(declared, dict):
+            for pattern, targets in declared.items():
+                if not isinstance(pattern, str) \
+                        or not isinstance(targets, list):
+                    continue
+                clean = [(t, directory) for t in targets
+                         if isinstance(t, str) and t]
+                if clean:
+                    paths[pattern] = clean
+    return base_url_dir, paths
+
+
+def tsconfig_aliases(root):
+    """[(config_dir, base_url_dir, paths)] for every tsconfig in root.
+
+    Bounded scan (skip dirs, file cap, size cap): a hostile checkout
+    cannot make alias detection the expensive part of analysis.
+    """
+    root = os.path.realpath(root)
+    if not os.path.isdir(root):
+        return []
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for filename in sorted(filenames):
+            if filename.startswith("tsconfig") \
+                    and filename.endswith(".json"):
+                rel = os.path.relpath(os.path.join(dirpath, filename), root)
+                base_url_dir, paths = _tsconfig_options(root, rel, set())
+                if base_url_dir is not None or paths:
+                    found.append((os.path.dirname(rel), base_url_dir,
+                                  paths))
+                if len(found) >= _MAX_TSCONFIGS:
+                    return found
+    return found
+
+
+def _resolve_tsconfig_alias(root, from_path, specifier, aliases):
+    """Files a bare specifier points at via tsconfig paths/baseUrl.
+
+    Only configs in an ancestor directory of the importing file
+    apply, nearest first: a sibling package's aliases must not
+    resolve this package's imports. paths patterns win over baseUrl,
+    matching the compiler. Every candidate is probed on disk.
+    """
+    if aliases is None:
+        aliases = tsconfig_aliases(root)
+    applicable = []
+    for config_dir, base_url_dir, paths in aliases:
+        if not config_dir or from_path.startswith(
+                config_dir.replace(os.sep, "/") + "/"):
+            applicable.append((len(config_dir), config_dir,
+                               base_url_dir, paths))
+    for _depth, _dir, base_url_dir, paths in sorted(
+            applicable, reverse=True):
+        for pattern, targets in paths.items():
+            matched = _match_paths_pattern(pattern, specifier)
+            if matched is None:
+                continue
+            for target, origin in targets:
+                substituted = target.replace("*", matched)
+                base = base_url_dir if base_url_dir is not None else origin
+                hits = _probe_js_base(
+                    root, _norm(os.path.join(base, substituted)))
+                if hits:
+                    return hits
+        if base_url_dir is not None:
+            hits = _probe_js_base(
+                root, _norm(os.path.join(base_url_dir, specifier)))
+            if hits:
+                return hits
+    return []
+
+
+def _match_paths_pattern(pattern, specifier):
+    """The * substitution for a paths pattern, or None when no match.
+    Exact patterns return ""."""
+    if "*" not in pattern:
+        return "" if pattern == specifier else None
+    prefix, _, suffix = pattern.partition("*")
+    if specifier.startswith(prefix) and specifier.endswith(suffix) \
+            and len(specifier) >= len(prefix) + len(suffix):
+        return specifier[len(prefix):len(specifier) - len(suffix)
+                         if suffix else None]
+    return None
+
+
 def import_edges(root, records):
     """(src_path, dst_path, kind) file -> file edges for resolved imports."""
     edges, seen = [], set()
     source_roots = _source_roots(records)
     workspaces = workspace_map(root)
+    aliases = tsconfig_aliases(root)
     for record in records:
         for imp in record["imports"]:
             targets = resolve_module(root, record["path"],
                                      record["language"], imp["module"],
-                                     source_roots, workspaces)
+                                     source_roots, workspaces, aliases)
             for target in targets:
                 _add_file_edge(edges, seen, record["path"], target, imp["kind"])
                 if record["language"] == "python":
@@ -291,7 +482,7 @@ def _records_by_path(records):
 
 
 def _resolve_name(root, by_path, path, name, seen, source_roots=(),
-                  workspaces=None):
+                  workspaces=None, aliases=None):
     """Chase a name to (path, kind, name), following barrel re-exports.
 
     `from pkg import api` where `pkg/__init__.py` does `from .core import
@@ -322,9 +513,9 @@ def _resolve_name(root, by_path, path, name, seen, source_roots=(),
                                   and not imp.get("names")):
             continue
         for target in resolve_module(root, path, record["language"],
-                                     imp["module"], source_roots, workspaces):
+                                     imp["module"], source_roots, workspaces, aliases):
             hit = _resolve_name(root, by_path, target, chase or name, seen,
-                                source_roots, workspaces)
+                                source_roots, workspaces, aliases)
             if hit is not None:
                 return hit
     return None
@@ -342,7 +533,7 @@ def _resolve_default(root, by_path, target):
             if d["name"] == name]
 
 
-def _import_bindings(root, record, source_roots=(), workspaces=None):
+def _import_bindings(root, record, source_roots=(), workspaces=None, aliases=None):
     """Local names bound by imports: (named, default, namespace) maps.
 
     named:     local -> (target_path, exported_name), e.g. `from m import f`
@@ -355,7 +546,7 @@ def _import_bindings(root, record, source_roots=(), workspaces=None):
             continue  # re-exported names are not local bindings
         targets = resolve_module(root, record["path"],
                                  record["language"], imp["module"],
-                                 source_roots, workspaces)
+                                 source_roots, workspaces, aliases)
         if not targets:
             continue
         target = targets[0]
@@ -389,9 +580,10 @@ def call_edges(root, records):
     by_path = _records_by_path(records)
     source_roots = _source_roots(records)
     workspaces = workspace_map(root)
+    aliases = tsconfig_aliases(root)
     for record in records:
         named, default, namespace = _import_bindings(root, record,
-                                                     source_roots, workspaces)
+                                                     source_roots, workspaces, aliases)
         local_defs = {}
         for d in record["defs"]:
             local_defs.setdefault(d["name"], []).append(d["kind"])
@@ -401,7 +593,7 @@ def call_edges(root, records):
                 continue
             hits = _resolve_call(root, by_path, record, named, default,
                                  namespace, local_defs, name, receiver,
-                                 source_roots, workspaces)
+                                 source_roots, workspaces, aliases)
             for hit in hits:
                 key = (record["path"],) + hit + ("call",)
                 if key not in seen:
@@ -410,7 +602,7 @@ def call_edges(root, records):
             for arg in call.get("args", ()):
                 for hit in _resolve_arg(root, by_path, record, named,
                                         default, namespace, local_defs, arg,
-                                        source_roots, workspaces):
+                                        source_roots, workspaces, aliases):
                     key = (record["path"],) + hit + ("uses",)
                     if key not in seen:
                         seen.add(key)
@@ -419,7 +611,7 @@ def call_edges(root, records):
 
 
 def _resolve_arg(root, by_path, record, named, default, namespace,
-                 local_defs, arg, source_roots, workspaces=None):
+                 local_defs, arg, source_roots, workspaces=None, aliases=None):
     """A name referenced in argument position is used: resolve it like a
     call target and return the hit, so callbacks and dependency-injected
     functions never look dead."""
@@ -429,7 +621,7 @@ def _resolve_arg(root, by_path, record, named, default, namespace,
         if arg in named:
             target, exported = named[arg]
             hit = _resolve_name(root, by_path, target, exported, set(),
-                                source_roots, workspaces)
+                                source_roots, workspaces, aliases)
             return [hit] if hit else []
         if arg in default:
             return _resolve_default(root, by_path, default[arg])
@@ -443,20 +635,20 @@ def _resolve_arg(root, by_path, record, named, default, namespace,
     if target is None:
         return []
     hit = _resolve_name(root, by_path, target, attr.partition(".")[0],
-                        set(), source_roots, workspaces)
+                        set(), source_roots, workspaces, aliases)
     return [hit] if hit else []
 
 
 def _resolve_call(root, by_path, record, named, default, namespace,
                   local_defs, name, receiver, source_roots=(),
-                  workspaces=None):
+                  workspaces=None, aliases=None):
     if receiver is None:
         if name in local_defs:
             return [(record["path"], kind, name) for kind in local_defs[name]]
         if name in named:
             target, exported = named[name]
             hit = _resolve_name(root, by_path, target, exported, set(),
-                                source_roots, workspaces)
+                                source_roots, workspaces, aliases)
             return [hit] if hit else []
         if name in default:
             return _resolve_default(root, by_path, default[name])
@@ -476,18 +668,18 @@ def _resolve_call(root, by_path, record, named, default, namespace,
     for key in (receiver, base):
         hits = _resolve_annotated_receiver(root, by_path, record, named,
                                            namespace, key, name,
-                                           source_roots, workspaces)
+                                           source_roots, workspaces, aliases)
         if hits:
             return hits
     if base in namespace:
         hit = _resolve_name(root, by_path, namespace[base], name, set(),
-                            source_roots, workspaces)
+                            source_roots, workspaces, aliases)
         return [hit] if hit else []
     if base in named:
         # `from m import obj` then `obj.method()`: obj names a module here
         # often enough (from pkg import submodule) to be worth the chase
         hit = _resolve_name(root, by_path, named[base][0], name, set(),
-                            source_roots, workspaces)
+                            source_roots, workspaces, aliases)
         return [hit] if hit else []
     return []
 
@@ -510,7 +702,7 @@ def _method_in_class(by_path, path, class_name, method_name):
 
 
 def _resolve_annotated_receiver(root, by_path, record, named, namespace,
-                                base, name, source_roots, workspaces=None):
+                                base, name, source_roots, workspaces=None, aliases=None):
     """Method hits for a call on an annotated receiver: `store.create()`
     where `store` is annotated as Store.
 
@@ -523,14 +715,14 @@ def _resolve_annotated_receiver(root, by_path, record, named, namespace,
     for type_text in record.get("receiver_types", {}).get(base, ()):
         for hit in _resolve_type_to_method(root, by_path, record, named,
                                            namespace, type_text, name,
-                                           source_roots, workspaces):
+                                           source_roots, workspaces, aliases):
             if hit not in hits:
                 hits.append(hit)
     return hits
 
 
 def _resolve_type_to_method(root, by_path, record, named, namespace,
-                            type_text, name, source_roots, workspaces=None):
+                            type_text, name, source_roots, workspaces=None, aliases=None):
     """Method hits for one annotation text, or [] when it names no class
     with the called method."""
     match = _QUALIFIED_TYPE.fullmatch(type_text.strip())
@@ -550,14 +742,14 @@ def _resolve_type_to_method(root, by_path, record, named, namespace,
     # Store; the first that names a class with the method wins.
     for ident in _TYPE_IDENT.findall(type_text):
         hit = _class_method_hit(root, by_path, record, named, ident, name,
-                                source_roots, workspaces)
+                                source_roots, workspaces, aliases)
         if hit is not None:
             return [hit]
     return []
 
 
 def _class_method_hit(root, by_path, record, named, class_name, name,
-                      source_roots, workspaces=None):
+                      source_roots, workspaces=None, aliases=None):
     """(path, "method", name) for a method of the named class, or None.
 
     The class may be defined in the calling file or imported by name
@@ -570,7 +762,7 @@ def _class_method_hit(root, by_path, record, named, class_name, name,
     if class_name in named:
         target, exported = named[class_name]
         resolved = _resolve_name(root, by_path, target, exported, set(),
-                                 source_roots, workspaces)
+                                 source_roots, workspaces, aliases)
         if resolved is not None:
             return _method_in_class(by_path, resolved[0], class_name, name)
     return None
@@ -587,12 +779,13 @@ def use_edges(root, records):
     by_path = _records_by_path(records)
     source_roots = _source_roots(records)
     workspaces = workspace_map(root)
+    aliases = tsconfig_aliases(root)
     for record in records:
         named, default, namespace = _import_bindings(root, record,
-                                                      source_roots, workspaces)
+                                                      source_roots, workspaces, aliases)
         for _local, (target, exported) in named.items():
             hit = _resolve_name(root, by_path, target, exported, set(),
-                                source_roots, workspaces)
+                                source_roots, workspaces, aliases)
             if hit:
                 _add_sym_edge(edges, seen, record["path"], hit, "uses")
         for _local, target in default.items():
@@ -606,7 +799,7 @@ def use_edges(root, records):
             # looks dead.
             targets = resolve_module(root, record["path"],
                                      record["language"], imp["module"],
-                                     source_roots, workspaces)
+                                     source_roots, workspaces, aliases)
             for target in targets:
                 for hit in _resolve_default(root, by_path, target):
                     _add_sym_edge(edges, seen, record["path"], hit, "uses")
@@ -621,8 +814,30 @@ def use_edges(root, records):
             for base in d.get("bases", ()):
                 for hit in _resolve_arg(root, by_path, record, named,
                                         default, namespace, local_defs,
-                                        base, source_roots, workspaces):
+                                        base, source_roots, workspaces, aliases):
                     _add_sym_edge(edges, seen, record["path"], hit, "uses")
+        # Angular template bindings use component members by name:
+        # inline template refs from the record, plus the templateUrl
+        # .html read from the checkout. Only names matching a def in
+        # this file or a base-class file earn an edge (an abstract
+        # base's members are bound by the subclass template that
+        # shares its .html); template locals and pipes were already
+        # filtered by template_identifiers.
+        template_refs = _template_refs(root, record)
+        if template_refs:
+            member_files = [(record["path"], local_defs)]
+            for base_path in _base_class_files(
+                    root, by_path, record, named, default, namespace,
+                    source_roots, workspaces, aliases):
+                base_defs = {}
+                for d in by_path[base_path]["defs"]:
+                    base_defs.setdefault(d["name"], []).append(d["kind"])
+                member_files.append((base_path, base_defs))
+            for ref in template_refs:
+                for member_path, defs in member_files:
+                    for kind in defs.get(ref, ()):
+                        _add_sym_edge(edges, seen, record["path"],
+                                      (member_path, kind, ref), "uses")
         # The symbol half of settings-string loading: the trailing
         # name of "pkg.backends.redis.RedisCache" is used when it
         # resolves to a real def in the resolved module file. Other
@@ -633,10 +848,70 @@ def use_edges(root, records):
                 if symbol is None:
                     continue
                 hit = _resolve_name(root, by_path, target, symbol, set(),
-                                    source_roots, workspaces)
+                                    source_roots, workspaces, aliases)
                 if hit:
                     _add_sym_edge(edges, seen, record["path"], hit, "uses")
     return edges
+
+
+def _base_class_files(root, by_path, record, named, default, namespace,
+                      source_roots, workspaces, aliases, seen=None):
+    """Files defining this record's classes' base classes, recursively.
+
+    A base expression resolves like an argument reference; only hits
+    that are classes count, and each file is visited once so an
+    inheritance cycle cannot loop the chase.
+    """
+    seen = set() if seen is None else seen
+    local_defs = {}
+    for d in record["defs"]:
+        local_defs.setdefault(d["name"], []).append(d["kind"])
+    found = []
+    for d in record["defs"]:
+        for base in d.get("bases", ()):
+            for hit in _resolve_arg(root, by_path, record, named, default,
+                                    namespace, local_defs, base,
+                                    source_roots, workspaces, aliases):
+                if hit[1] != "class" or hit[0] in seen \
+                        or hit[0] == record["path"]:
+                    continue
+                seen.add(hit[0])
+                found.append(hit[0])
+                base_record = by_path[hit[0]]
+                base_named, base_default, base_ns = _import_bindings(
+                    root, base_record, source_roots, workspaces, aliases)
+                found.extend(_base_class_files(
+                    root, by_path, base_record, base_named, base_default,
+                    base_ns, source_roots, workspaces, aliases, seen))
+    return found
+
+
+_MAX_TEMPLATE_BYTES = 1000000
+
+
+def _template_refs(root, record):
+    """Member names the record's Angular template binds (maybe none).
+
+    Inline refs ride on the record; a templateUrl .html is read from
+    the checkout, bounded and confined to it: a templateUrl escaping
+    the repo or naming a missing file contributes nothing.
+    """
+    refs = list(record.get("template_refs", ()))
+    url = record.get("template_url")
+    if url:
+        rel = _norm(os.path.join(os.path.dirname(record["path"]), url))
+        if not rel.startswith(".." + os.sep) and not os.path.isabs(rel):
+            abspath = os.path.join(root, rel)
+            try:
+                if os.path.getsize(abspath) <= _MAX_TEMPLATE_BYTES:
+                    with open(abspath, encoding="utf-8",
+                              errors="replace") as handle:
+                        for ref in template_identifiers(handle.read()):
+                            if ref not in refs:
+                                refs.append(ref)
+            except OSError:
+                pass
+    return refs
 
 
 def _add_sym_edge(edges, seen, src, hit, kind):

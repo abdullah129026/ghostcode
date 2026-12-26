@@ -75,7 +75,8 @@ def _iter_nodes(root):
 
 def _enclosing_class(ancestors):
     for node in reversed(ancestors):
-        if node.type in ("class_definition", "class_declaration"):
+        if node.type in ("class_definition", "class_declaration",
+                         "abstract_class_declaration"):
             name = node.child_by_field_name("name")
             return _text(name) if name is not None else None
     return None
@@ -96,7 +97,9 @@ def _js_superclass(node):
                 if grand.type == "extends_clause":
                     for expr in grand.children:
                         if expr.is_named:
-                            return _text(expr)
+                            # ManagementListComponent<Tag> is still
+                            # ManagementListComponent to the resolver.
+                            return _text(expr).split("<")[0].strip()
     return None
 
 
@@ -111,21 +114,24 @@ def extract_file(path, source):
         raise ValueError(f"unsupported file type: {path}")
     tree = _PARSERS[language].parse(source)
     dotted_strings = ()
+    template_url, template_refs = None, ()
     if language == "python":
         (imports, defs, exports, calls, receiver_types,
          dotted_strings) = _extract_python(tree.root_node)
         has_main_guard = _py_main_guard(tree.root_node)
         default_export = None
     else:
-        imports, defs, exports, calls, default_export, receiver_types = (
-            _extract_js(tree.root_node))
+        (imports, defs, exports, calls, default_export, receiver_types,
+         template_url, template_refs) = _extract_js(tree.root_node)
         has_main_guard = False
     loc = source.count(b"\n") + (0 if source.endswith(b"\n") else 1)
     return schema.file_record(path, language, loc, imports, defs, exports, calls,
                               has_main_guard=has_main_guard,
                               default_export=default_export,
                               receiver_types=receiver_types,
-                              dotted_strings=dotted_strings)
+                              dotted_strings=dotted_strings,
+                              template_url=template_url,
+                              template_refs=template_refs)
 
 
 # ---------------------------------------------------------------------------
@@ -552,6 +558,121 @@ def _py_dynamic_import(node):
 
 
 # ---------------------------------------------------------------------------
+# Angular templates: bindings name component members no call ever names
+# ---------------------------------------------------------------------------
+
+# Expression contexts in a template that bind component members:
+# {{ interpolation }}, [prop] / [(two-way)] / (event) / *structural
+# attribute values, and @if/@for/@switch control-flow headers. Plain
+# text and plain attribute values are data, never references, so a
+# member named only there stays flaggable.
+_TEMPLATE_EXPR_RES = (
+    re.compile(r"\{\{(.*?)\}\}", re.S),
+    re.compile(r"""[\[\(][\w.\-$\]]+[\]\)]\s*=\s*"([^"]*)\""""),
+    re.compile(r"""[\[\(][\w.\-$\]]+[\]\)]\s*=\s*'([^']*)'"""),
+    re.compile(r"""\*[\w]+\s*=\s*"([^"]*)\""""),
+    re.compile(r"""\*[\w]+\s*=\s*'([^']*)'"""),
+    re.compile(r"@let\s+\w+\s*=\s*([^;]+);"),
+)
+_TEMPLATE_CONTROL_RE = re.compile(r"@(?:if|else if|for|switch|case)\s*\(")
+_TEMPLATE_KEYWORDS = {
+    "true", "false", "null", "undefined", "this", "new", "in", "of",
+    "instanceof", "typeof", "let", "as", "track", "$event", "$index",
+    "$count", "$first", "$last", "$even", "$odd",
+}
+_TEMPLATE_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+_TEMPLATE_STRING_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
+# Template-local declarations: @for (item of items), let-item in
+# ng-template, #ref template reference variables. Locals shadow
+# members, so they never count as member references.
+_TEMPLATE_LOCAL_RES = (
+    re.compile(r"@for\s*\(\s*([A-Za-z_$][\w$]*)\s+of\b"),
+    re.compile(r"\blet-([A-Za-z_$][\w$]*)"),
+    re.compile(r"\*[\w]+\s*=\s*\"let\s+([A-Za-z_$][\w$]*)"),
+    re.compile(r"#([A-Za-z_$][\w$]*)"),
+    re.compile(r"@let\s+([A-Za-z_$][\w$]*)\s*="),
+)
+
+
+def _template_control_exprs(text):
+    """@if/@for/@switch header expressions, balanced-paren scanned so
+    `@if (items().length && ready)` keeps the whole condition."""
+    exprs = []
+    for match in _TEMPLATE_CONTROL_RE.finditer(text):
+        depth, i, in_string = 1, match.end(), None
+        while i < len(text) and depth:
+            ch = text[i]
+            if in_string:
+                if ch == in_string and text[i - 1] != "\\":
+                    in_string = None
+            elif ch in "\"'`":
+                in_string = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            exprs.append(text[match.end():i - 1])
+    return exprs
+
+
+def template_identifiers(text):
+    """Member names an Angular template binds, conservatively.
+
+    Only expression contexts count (see _TEMPLATE_EXPR_RES); inside an
+    expression, a root identifier counts unless it is a keyword, a
+    template local, a property after a dot, a pipe name after |, or
+    an object-literal key. The resolver only honors names matching a
+    def in the component file, so a stray identifier hides nothing.
+    # ponytail: regex plus a balanced-paren scan over template text,
+    # not an Angular parser; anything it cannot read cleanly can only
+    # miss a reference, never invent one.
+    """
+    locals_ = set()
+    for pattern in _TEMPLATE_LOCAL_RES:
+        locals_.update(pattern.findall(text))
+    refs = []
+    exprs = [expr for pattern in _TEMPLATE_EXPR_RES
+             for expr in pattern.findall(text)]
+    exprs.extend(_template_control_exprs(text))
+    for expr in exprs:
+        expr = _TEMPLATE_STRING_RE.sub("''", expr)
+        for match in _TEMPLATE_IDENT_RE.finditer(expr):
+            name = match.group()
+            before = expr[:match.start()].rstrip()
+            after = expr[match.end():].lstrip()
+            if name in _TEMPLATE_KEYWORDS or name in locals_:
+                continue
+            if before.endswith((".", "|")):
+                continue  # property access or pipe name
+            if after.startswith(":") and before.endswith(("{", ",")):
+                continue  # object-literal key, not a reference
+            if name not in refs:
+                refs.append(name)
+    return refs
+
+
+def _js_template_info(node):
+    """(template_url, template_refs) from a @Component decorator pair.
+
+    `templateUrl: './x.component.html'` records the path as written;
+    an inline `template: '...'` records its bound member names.
+    Anything computed (a variable, a call) records nothing.
+    """
+    key = node.child_by_field_name("key")
+    value = node.child_by_field_name("value")
+    if key is None or value is None:
+        return None, ()
+    name = _text(key).strip("\"'")
+    if name == "templateUrl" and value.type == "string":
+        return _text(value).strip("\"'`"), ()
+    if name == "template" and value.type in ("string", "template_string"):
+        return None, tuple(template_identifiers(_text(value)))
+    return None, ()
+
+
+# ---------------------------------------------------------------------------
 # JavaScript / TypeScript (same node types, different parser per extension)
 # ---------------------------------------------------------------------------
 
@@ -559,11 +680,16 @@ def _extract_js(root):
     imports, defs, exports, calls = [], [], [], []
     default_export = None
     receiver_types = {}
+    template_url, template_refs = None, ()
+    # class_body node id -> a decorator sibling precedes the next
+    # method/accessor (@ViewChild setter): the framework invokes it.
+    decorated_bodies = set()
     for node, ancestors in _iter_nodes(root):
         if node.type == "import_statement":
             imports.append(_js_import(node))
         elif node.type in ("function_declaration", "generator_function_declaration",
-                           "class_declaration"):
+                           "class_declaration",
+                           "abstract_class_declaration"):
             name = node.child_by_field_name("name")
             if name is None:
                 continue
@@ -579,12 +705,38 @@ def _extract_js(root):
             defs.append(schema.def_record(kind, _text(name), _lineno(node),
                                           _end_lineno(node), parent,
                                           bases=bases))
+        elif node.type == "decorator":
+            # A decorator directly in a class body precedes the next
+            # method/accessor (@ViewChild setter, @HostListener): the
+            # framework invokes it, no call edge ever points at it.
+            if ancestors and ancestors[-1].type == "class_body":
+                decorated_bodies.add(id(ancestors[-1]))
+        elif node.type == "pair":
+            url, refs = _js_template_info(node)
+            if url is not None:
+                template_url = url
+            if refs:
+                template_refs = refs
+            if not _js_export_surface(ancestors):
+                # {zip: ZipArchive}: a name held as an object value is
+                # used. The key is data, never a reference. Inside an
+                # export surface it is not a use: JS unused-export
+                # detection depends on exported names staying flaggable.
+                value = node.child_by_field_name("value")
+                if value is not None:
+                    for ref in _js_direct_refs(value):
+                        _record_ref(calls, ref, _lineno(value))
         elif node.type == "method_definition":
             name = node.child_by_field_name("name")
+            decorated = bool(ancestors
+                             and id(ancestors[-1]) in decorated_bodies)
+            if decorated:
+                decorated_bodies.discard(id(ancestors[-1]))
             if name is not None:
-                defs.append(schema.def_record("method", _text(name), _lineno(node),
-                                              _end_lineno(node),
-                                              _enclosing_class(ancestors)))
+                defs.append(schema.def_record(
+                    "method", _text(name), _lineno(node),
+                    _end_lineno(node), _enclosing_class(ancestors),
+                    decorated=decorated))
         elif node.type == "variable_declarator":
             record = _js_var_function(node)
             if record is not None:
@@ -654,15 +806,6 @@ def _extract_js(root):
             # and imported names resolve through the usual machinery.
             for ref in _jsx_refs(node):
                 calls.append(schema.call_record(ref, None, _lineno(node)))
-        elif node.type == "pair" and not _js_export_surface(ancestors):
-            # {zip: ZipArchive}: a name held as an object value is
-            # used. The key is data, never a reference. Inside an
-            # export surface it is not a use: JS unused-export
-            # detection depends on exported names staying flaggable.
-            value = node.child_by_field_name("value")
-            if value is not None:
-                for ref in _js_direct_refs(value):
-                    _record_ref(calls, ref, _lineno(value))
         elif node.type == "array" and not _js_export_surface(ancestors):
             for child in node.children:
                 for ref in _js_direct_refs(child):
@@ -693,7 +836,8 @@ def _extract_js(root):
                 if ctor is not None:
                     _record_receiver_text(receiver_types, left,
                                           _constructor_type(_text(ctor)))
-    return imports, defs, exports, calls, default_export, receiver_types
+    return (imports, defs, exports, calls, default_export, receiver_types,
+            template_url, template_refs)
 
 
 def _js_import(node):
@@ -789,7 +933,9 @@ def _js_export_info(node):
                 if is_default or alias == "default":
                     default = text
         elif child.type in ("function_declaration", "generator_function_declaration",
-                            "class_declaration", "variable_declarator"):
+                            "class_declaration",
+                            "abstract_class_declaration",
+                            "variable_declarator"):
             name = child.child_by_field_name("name")
             if name is not None:
                 names.append(_text(name))
