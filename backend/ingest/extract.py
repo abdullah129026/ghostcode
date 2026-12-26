@@ -329,12 +329,42 @@ def _extract_python(root):
             # `store = Store()` / `self.store = Store()`: constructed
             # receiver types.
             _record_assignment_receiver(receiver_types, node)
+            # `DEFAULT = ZipArchive`: a name assigned as a value is
+            # used, exactly like a name passed as an argument.
+            right = node.child_by_field_name("right")
+            if right is not None:
+                for ref in _py_direct_refs(right):
+                    _record_ref(calls, ref, _lineno(right))
         elif node.type == "typed_parameter":
             # `def make(store: Store)`: the parameter's annotation.
             # The name is the first child; the type is the `type` field.
             name = node.children[0] if node.children else None
             _record_receiver_type(receiver_types, name,
                                   node.child_by_field_name("type"))
+        elif node.type in ("dictionary", "list", "tuple", "set"):
+            # {'zip': ZipArchive}, [Handler]: names held as values in
+            # a container are used. Nested containers arrive as their
+            # own nodes; string keys are data, never references.
+            for child in node.children:
+                value = (child.child_by_field_name("value")
+                         if child.type == "pair" else child)
+                if value is not None:
+                    for ref in _py_direct_refs(value):
+                        _record_ref(calls, ref, _lineno(value))
+        elif node.type in ("default_parameter",
+                           "typed_default_parameter"):
+            # `def make(handler=ZipArchive)`: a default value is a
+            # reference evaluated at definition time.
+            value = node.child_by_field_name("value")
+            if value is not None:
+                for ref in _py_direct_refs(value):
+                    _record_ref(calls, ref, _lineno(value))
+        elif node.type == "decorator":
+            # `@register` without parentheses: the bare name is a
+            # reference (the call form is recorded as a call).
+            for child in node.children:
+                for ref in _py_direct_refs(child):
+                    _record_ref(calls, ref, _lineno(child))
         elif node.type == "call":
             dynamic = _py_dynamic_import(node)
             if dynamic is not None:
@@ -345,12 +375,7 @@ def _extract_python(root):
             # `return _inner`: a returned name is used by the caller.
             for child in node.children:
                 for ref in _py_arg_refs(child):
-                    if "." in ref:
-                        receiver, _, name = ref.rpartition(".")
-                    else:
-                        receiver, name = None, ref
-                    calls.append(schema.call_record(name, receiver,
-                                                    _lineno(child)))
+                    _record_ref(calls, ref, _lineno(child))
         elif node.type == "type":
             # `def f(req: CodeRequest)`: names in type position are
             # references. Nested types (Optional[X]) arrive as their own
@@ -448,6 +473,30 @@ def _py_call_args(node):
     return refs
 
 
+def _record_ref(calls, ref, lineno):
+    """Record a value reference as a call-shaped edge source: the
+    resolver treats a bare name like a call target and a dotted name
+    like a receiver call, which is exactly how a referenced class
+    or function resolves."""
+    if "." in ref:
+        receiver, _, name = ref.rpartition(".")
+    else:
+        receiver, name = None, ref
+    if name:
+        calls.append(schema.call_record(name, receiver, lineno))
+
+
+def _py_direct_refs(node):
+    """[dotted name] when node itself is a name reference, else [].
+    Containers are handled by their own node visit, so this never
+    recurses: one reference, one record."""
+    if node.type == "identifier":
+        return [_text(node)]
+    if node.type == "attribute":
+        return [_py_dotted(node)]
+    return []
+
+
 def _py_arg_refs(node):
     if node.type == "identifier":
         return [_text(node)]
@@ -456,6 +505,17 @@ def _py_arg_refs(node):
     if node.type == "keyword_argument":
         value = node.child_by_field_name("value")
         return _py_arg_refs(value) if value is not None else []
+    if node.type in ("dictionary", "list", "tuple", "set",
+                     "parenthesized_expression"):
+        # f([Handler]), return {'zip': ZipArchive}: references held
+        # in a container argument are still references.
+        refs = []
+        for child in node.children:
+            value = (child.child_by_field_name("value")
+                     if child.type == "pair" else child)
+            if value is not None:
+                refs.extend(_py_arg_refs(value))
+        return refs
     return []
 
 
@@ -533,8 +593,12 @@ def _extract_js(root):
             _record_receiver_type(receiver_types,
                                   node.child_by_field_name("name"),
                                   node.child_by_field_name("type"))
-            # `const store = new Store()`: the constructed receiver.
+            # `const handler = ZipArchive`: assigned value reference.
             value = node.child_by_field_name("value")
+            if value is not None:
+                for ref in _js_direct_refs(value):
+                    _record_ref(calls, ref, _lineno(value))
+            # `const store = new Store()`: the constructed receiver.
             if value is not None and value.type == "new_expression":
                 ctor = value.child_by_field_name("constructor")
                 if ctor is not None:
@@ -590,8 +654,35 @@ def _extract_js(root):
             # and imported names resolve through the usual machinery.
             for ref in _jsx_refs(node):
                 calls.append(schema.call_record(ref, None, _lineno(node)))
+        elif node.type == "pair" and not _js_export_surface(ancestors):
+            # {zip: ZipArchive}: a name held as an object value is
+            # used. The key is data, never a reference. Inside an
+            # export surface it is not a use: JS unused-export
+            # detection depends on exported names staying flaggable.
+            value = node.child_by_field_name("value")
+            if value is not None:
+                for ref in _js_direct_refs(value):
+                    _record_ref(calls, ref, _lineno(value))
+        elif node.type == "array" and not _js_export_surface(ancestors):
+            for child in node.children:
+                for ref in _js_direct_refs(child):
+                    _record_ref(calls, ref, _lineno(child))
+        elif (node.type == "shorthand_property_identifier"
+              and not _js_export_surface(ancestors)):
+            # {ZipArchive}: shorthand value reference.
+            _record_ref(calls, _text(node), _lineno(node))
+        elif node.type == "return_statement":
+            for child in node.children:
+                for ref in _js_direct_refs(child):
+                    _record_ref(calls, ref, _lineno(child))
         elif node.type == "assignment_expression":
             exports.extend(_js_cjs_export(node))
+            # `handler = ZipArchive`: assigned value reference, unless
+            # the assignment IS the export surface (module.exports).
+            right = node.child_by_field_name("right")
+            if right is not None and not _js_export_surface((node,)):
+                for ref in _js_direct_refs(right):
+                    _record_ref(calls, ref, _lineno(right))
             # `store = new Store();`: the constructed receiver.
             left = node.child_by_field_name("left")
             right = node.child_by_field_name("right")
@@ -753,11 +844,50 @@ def _js_call_args(node):
     return refs
 
 
+def _js_export_surface(ancestors):
+    """True inside `export ...` or a `module.exports = ...` /
+    `exports.x = ...` assignment: names there are export surface,
+    and unused-export detection needs them flaggable, so value
+    references inside do not count as uses."""
+    for node in ancestors:
+        if node.type == "export_statement":
+            return True
+        if node.type == "assignment_expression":
+            left = node.child_by_field_name("left")
+            if left is not None and _text(left).startswith(
+                    ("module.exports", "exports.")):
+                return True
+    return False
+
+
+def _js_direct_refs(node):
+    """[dotted name] when node itself is a name reference, else []."""
+    if node.type == "identifier":
+        return [_text(node)]
+    if node.type == "member_expression":
+        return [_js_dotted(node)]
+    return []
+
+
 def _js_arg_refs(node):
     if node.type == "identifier":
         return [_text(node)]
     if node.type == "member_expression":
         return [_js_dotted(node)]
+    if node.type in ("array", "object"):
+        # f([Handler]), f({zip: ZipArchive}): container-held
+        # references are still references.
+        refs = []
+        for child in node.children:
+            if child.type == "pair":
+                value = child.child_by_field_name("value")
+                if value is not None:
+                    refs.extend(_js_arg_refs(value))
+            elif child.type == "shorthand_property_identifier":
+                refs.append(_text(child))
+            else:
+                refs.extend(_js_arg_refs(child))
+        return refs
     return []
 
 

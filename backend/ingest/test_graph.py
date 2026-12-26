@@ -1495,3 +1495,82 @@ def test_dotted_string_loading_marks_module_and_symbol_used(tmp_path):
     # One dot: not a settings path, so thing.py stays a ghost file.
     assert "pkg/thing.py" in files
     assert ("pkg/thing.py", "Thing") in symbols
+
+
+def test_value_references_count_as_used(tmp_path):
+    """A name referenced as a value is used: dict value, list element,
+    assignment right side, imported and module-qualified forms. A
+    class only named in a string key, and one never referenced at
+    all, stay ghosts (controls)."""
+    (tmp_path / "handlers.py").write_text(
+        "class ZipHandler:\n    pass\n"
+        "\n"
+        "class TarHandler:\n    pass\n")
+    (tmp_path / "app.py").write_text(
+        "import handlers\n"
+        "from handlers import ZipHandler\n"
+        "\n"
+        "class LocalHandler:\n    pass\n"
+        "\n"
+        "class ListedHandler:\n    pass\n"
+        "\n"
+        "class AssignedHandler:\n    pass\n"
+        "\n"
+        "class StringOnly:\n    pass\n"
+        "\n"
+        "class NeverUsed:\n    pass\n"
+        "\n"
+        "REGISTRY = {'zip': ZipHandler, 'tar': handlers.TarHandler,\n"
+        "            'local': LocalHandler, 'StringOnly': 1}\n"
+        "ALL = [ListedHandler]\n"
+        "DEFAULT = AssignedHandler\n")
+    _files, symbols = _ghost_sets(tmp_path)
+    assert ("handlers.py", "ZipHandler") not in symbols
+    assert ("handlers.py", "TarHandler") not in symbols
+    assert ("app.py", "LocalHandler") not in symbols
+    assert ("app.py", "ListedHandler") not in symbols
+    assert ("app.py", "AssignedHandler") not in symbols
+    assert ("app.py", "StringOnly") in symbols
+    assert ("app.py", "NeverUsed") in symbols
+
+
+def test_tests_py_is_a_test_entry_point(tmp_path):
+    """tests.py is discovered by the test runner like test_*.py:
+    neither file nor symbols ghost. A lookalike name stays flaggable
+    (control)."""
+    _write = lambda rel, text: (
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True),
+        (tmp_path / rel).write_text(text))
+    _write("scripts/tests.py",
+           "def test_smoke():\n    return 1\n")
+    _write("scripts/mytests.py",
+           "def helper():\n    return 1\n")
+    files, symbols = _ghost_sets(tmp_path)
+    assert "scripts/tests.py" not in files
+    assert ("scripts/tests.py", "test_smoke") not in symbols
+    assert "scripts/mytests.py" in files
+    assert ("scripts/mytests.py", "helper") in symbols
+
+
+def test_backend_base_py_is_framework_loaded(tmp_path):
+    """backends/<name>/base.py is loaded by the framework's backend
+    loader (the ENGINE string names the package, base.py is the
+    convention inside it): neither file nor symbols ghost. A base.py
+    elsewhere, and one directly under backends/, stay flaggable
+    (controls)."""
+    _write = lambda rel, text: (
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True),
+        (tmp_path / rel).write_text(text))
+    _write("db/backends/postgis/base.py",
+           "class DatabaseWrapper:\n    pass\n")
+    _write("db/backends/base.py",
+           "class StrayBase:\n    pass\n")
+    _write("other/base.py",
+           "class OtherBase:\n    pass\n")
+    files, symbols = _ghost_sets(tmp_path)
+    assert "db/backends/postgis/base.py" not in files
+    assert ("db/backends/postgis/base.py", "DatabaseWrapper") not in symbols
+    assert "db/backends/base.py" in files
+    assert ("db/backends/base.py", "StrayBase") in symbols
+    assert "other/base.py" in files
+    assert ("other/base.py", "OtherBase") in symbols

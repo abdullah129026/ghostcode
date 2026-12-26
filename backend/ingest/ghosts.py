@@ -21,6 +21,10 @@ Entry rules (v1, app-oriented; tuned against real repos on Day 7):
   `static/`, `locale/`, `migrations/`, `templatetags/`, and
   `management/commands/` are loaded by the framework/browser by path,
   never imported by name, so neither the file nor its symbols ghost.
+- `tests.py` is a test entry point like `test_*.py` (test discovery
+  loads it by name), and `backends/<name>/base.py` is loaded by the
+  framework's backend loader when a settings string names the
+  backend package.
 - Django convention files inside a package: `apps.py` (AppConfig,
   loaded via INSTALLED_APPS), `admin.py` (autodiscovered), and
   `context_processors.py` (named in TEMPLATES settings) are loaded by
@@ -118,7 +122,8 @@ def _is_test_file(path):
     if any(part in _TEST_DIRNAMES for part in parts[:-1]):
         return True
     stem = parts[-1]
-    return (stem.startswith("test_") or stem.endswith("_test.py")
+    return (stem == "tests.py" or stem.startswith("test_")
+            or stem.endswith("_test.py")
             or ".test." in stem or ".spec." in stem)
 
 
@@ -133,8 +138,15 @@ def _is_framework_loaded(path):
     parts = _parts(path)
     if any(part in _FRAMEWORK_DIRNAMES for part in parts[:-1]):
         return True
-    return any(parts[i:i + 2] == ["management", "commands"]
-               for i in range(len(parts) - 2))
+    if any(parts[i:i + 2] == ["management", "commands"]
+           for i in range(len(parts) - 2)):
+        return True
+    # backends/<name>/base.py: the ENGINE/settings string names the
+    # backend package, and the framework's loader imports base.py
+    # inside it by convention (Django GIS/DB backends). The subdir
+    # requirement keeps a stray backends/base.py flaggable.
+    return (len(parts) >= 3 and parts[-1] == "base.py"
+            and parts[-3] == "backends")
 
 
 # Django files the framework loads by convention, never by import:

@@ -129,6 +129,13 @@ Documented, not hidden:
   strings (`"pkg.backends.redis.RedisCache"`) mark the resolved
   module and named symbol used, but only when the string resolves
   to a real repo file; a string pointing nowhere hides nothing.
+  Names referenced as values count as used (dict/object values,
+  list/array elements, assignment right sides, default parameter
+  values, bare decorators), while names inside a JS export surface
+  stay flaggable so unused-export detection keeps working.
+  `tests.py` is a test entry point like `test_*.py`, and
+  `backends/<name>/base.py` is framework-loaded when a settings
+  string names the backend package.
 - React lifecycle methods (`render`, `getDerivedStateFromError`) now
   resolve since v2 item 2 slice 1: a method in the React lifecycle
   set is live when its class extends `React.Component` /
