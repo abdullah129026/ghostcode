@@ -21,6 +21,11 @@ Entry rules (v1, app-oriented; tuned against real repos on Day 7):
   `static/`, `locale/`, `migrations/`, `templatetags/`, and
   `management/commands/` are loaded by the framework/browser by path,
   never imported by name, so neither the file nor its symbols ghost.
+- Django convention files inside a package: `apps.py` (AppConfig,
+  loaded via INSTALLED_APPS), `admin.py` (autodiscovered), and
+  `context_processors.py` (named in TEMPLATES settings) are loaded by
+  the framework, never imported by user code. `signals.py` is NOT in
+  the list: Django does not auto-load it, apps import it explicitly.
 - Python `__all__` names are the module's public API: live even when
   no importer in the repo names them.
 """
@@ -132,9 +137,31 @@ def _is_framework_loaded(path):
                for i in range(len(parts) - 2))
 
 
+# Django files the framework loads by convention, never by import:
+# apps.py (AppConfig via INSTALLED_APPS), admin.py (autodiscovery),
+# context_processors.py (TEMPLATES settings). signals.py is excluded
+# on purpose: Django does not auto-load it.
+_CONVENTION_ENTRY_FILES = {"apps.py", "admin.py", "context_processors.py"}
+
+
+def _is_convention_entry(path, known_paths):
+    """True for a Django convention file inside a Python package.
+
+    The package check (a sibling __init__.py among the records) keeps
+    a stray top-level admin.py script flaggable: convention loading
+    only happens for installed apps, which are packages.
+    """
+    parts = _parts(path)
+    if parts[-1] not in _CONVENTION_ENTRY_FILES or len(parts) < 2:
+        return False
+    sibling_init = "/".join(parts[:-1] + ["__init__.py"])
+    return sibling_init in known_paths
+
+
 def entry_files(records):
     """Repo-relative paths that are program entry points, never ghosts."""
     entries = set()
+    known_paths = {r["path"] for r in records}
     for record in records:
         path = record["path"]
         base = _parts(path)[-1]
@@ -149,6 +176,10 @@ def entry_files(records):
         elif _is_framework_loaded(path):
             # Loaded by path convention (migrations, templatetags,
             # management commands, static, locale); no import edge.
+            entries.add(path)
+        elif _is_convention_entry(path, known_paths):
+            # Django convention file (apps/admin/context_processors)
+            # inside a package: framework-loaded, no import edge.
             entries.add(path)
         elif language in ("javascript", "typescript", "tsx") and (
                 (len(_parts(path)) == 1 and base in _JS_ROOT_ENTRIES)
@@ -202,6 +233,11 @@ def live_symbols(records, graph):
             # Framework-loaded by path (migrations, templatetags,
             # management commands, static, locale): the framework
             # invokes these, no static call edge points at them.
+            live.update(ids)
+        elif _is_convention_entry(path, by_path):
+            # Django convention file inside a package: the framework
+            # loads and invokes these, no static call edge points at
+            # them.
             live.update(ids)
         elif (by_path.get(path, {}).get("language") == "python"
               and name in by_path.get(path, {}).get("exports", ())):

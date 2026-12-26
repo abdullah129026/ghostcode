@@ -1405,3 +1405,93 @@ def test_self_attribute_receiver_keeps_imported_method_live(tmp_path):
     assert ("vault.py", "purge") not in symbols
     assert ("vault.py", "keep") in symbols
     assert ("cache.py", "warm") in symbols
+
+
+def test_base_class_counts_as_used(tmp_path):
+    """A class used only as a base class is live: same file, imported
+    by name, and module-qualified. A class nobody subclasses or calls
+    stays a ghost (control)."""
+    (tmp_path / "mixins.py").write_text(
+        "class ImportedMixin:\n"
+        "    def help(self):\n        return 1\n"
+        "\n"
+        "class QualifiedBase:\n"
+        "    def help(self):\n        return 2\n")
+    (tmp_path / "app.py").write_text(
+        "import mixins\n"
+        "from mixins import ImportedMixin\n"
+        "\n"
+        "class LocalMixin:\n"
+        "    def help(self):\n        return 0\n"
+        "\n"
+        "class NeverUsed:\n"
+        "    def help(self):\n        return 9\n"
+        "\n"
+        "class View(LocalMixin, ImportedMixin, mixins.QualifiedBase):\n"
+        "    pass\n")
+    _files, symbols = _ghost_sets(tmp_path)
+    assert ("app.py", "LocalMixin") not in symbols
+    assert ("mixins.py", "ImportedMixin") not in symbols
+    assert ("mixins.py", "QualifiedBase") not in symbols
+    assert ("app.py", "NeverUsed") in symbols
+
+
+def test_django_convention_files_in_package_are_entry_points(tmp_path):
+    """apps.py, admin.py, context_processors.py inside a package are
+    framework-loaded: neither file nor symbols ghost. A top-level
+    admin.py with no package around it stays flaggable (control), and
+    signals.py is not auto-loaded by Django, so it stays flaggable
+    too."""
+    _write = lambda rel, text: (
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True),
+        (tmp_path / rel).write_text(text))
+    _write("myapp/__init__.py", "")
+    _write("myapp/apps.py",
+           "class MyappConfig:\n    name = 'myapp'\n")
+    _write("myapp/admin.py",
+           "class ThingAdmin:\n    pass\n")
+    _write("myapp/context_processors.py",
+           "def flags(request):\n    return {}\n")
+    _write("myapp/signals.py",
+           "def on_save(sender):\n    return 1\n")
+    _write("admin.py",
+           "def stray_admin():\n    return 1\n")
+    files, symbols = _ghost_sets(tmp_path)
+    for rel in ("myapp/apps.py", "myapp/admin.py",
+                "myapp/context_processors.py"):
+        assert rel not in files, rel
+        assert all(path != rel for path, _name in symbols), rel
+    assert "myapp/signals.py" in files
+    assert ("myapp/signals.py", "on_save") in symbols
+    assert "admin.py" in files
+    assert ("admin.py", "stray_admin") in symbols
+
+
+def test_dotted_string_loading_marks_module_and_symbol_used(tmp_path):
+    """A settings-style dotted string resolving to a real repo file
+    keeps that file and the named symbol live. Controls: other
+    symbols in the same file stay ghosts, a string resolving to
+    nothing hides nothing, and a one-dot string never qualifies."""
+    _write = lambda rel, text: (
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True),
+        (tmp_path / rel).write_text(text))
+    _write("pkg/__init__.py", "")
+    _write("pkg/backends/__init__.py", "")
+    _write("pkg/backends/redis.py",
+           "class RedisCache:\n    pass\n"
+           "\n"
+           "class UnusedCache:\n    pass\n")
+    _write("pkg/thing.py",
+           "class Thing:\n    pass\n")
+    _write("settings.py",
+           "CACHES = {'default': "
+           "{'BACKEND': 'pkg.backends.redis.RedisCache'}}\n"
+           "EXTERNAL = 'nope.nothing.here.Thing'\n"
+           "ONE_DOT = 'pkg.thing'\n")
+    files, symbols = _ghost_sets(tmp_path)
+    assert "pkg/backends/redis.py" not in files
+    assert ("pkg/backends/redis.py", "RedisCache") not in symbols
+    assert ("pkg/backends/redis.py", "UnusedCache") in symbols
+    # One dot: not a settings path, so thing.py stays a ghost file.
+    assert "pkg/thing.py" in files
+    assert ("pkg/thing.py", "Thing") in symbols

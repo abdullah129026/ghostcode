@@ -110,8 +110,10 @@ def extract_file(path, source):
     if language is None:
         raise ValueError(f"unsupported file type: {path}")
     tree = _PARSERS[language].parse(source)
+    dotted_strings = ()
     if language == "python":
-        imports, defs, exports, calls, receiver_types = _extract_python(tree.root_node)
+        (imports, defs, exports, calls, receiver_types,
+         dotted_strings) = _extract_python(tree.root_node)
         has_main_guard = _py_main_guard(tree.root_node)
         default_export = None
     else:
@@ -122,7 +124,8 @@ def extract_file(path, source):
     return schema.file_record(path, language, loc, imports, defs, exports, calls,
                               has_main_guard=has_main_guard,
                               default_export=default_export,
-                              receiver_types=receiver_types)
+                              receiver_types=receiver_types,
+                              dotted_strings=dotted_strings)
 
 
 # ---------------------------------------------------------------------------
@@ -249,9 +252,35 @@ def _py_all_names(node):
     return names
 
 
+# A settings-style dotted path: at least two dots, so "app.views" and
+# version-ish strings never qualify. The resolver additionally requires
+# the path to resolve to a real repo file before it marks anything used.
+_DOTTED_STRING_RE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){2,}")
+
+
+def _py_bases(node):
+    """Superclass expressions of a class_definition, as written:
+    `class C(Mixin, mod.Base, Generic[T], metaclass=M)` records
+    ["Mixin", "mod.Base", "Generic"]. Keyword arguments are not bases."""
+    superclasses = node.child_by_field_name("superclasses")
+    if superclasses is None:
+        return ()
+    bases = []
+    for child in superclasses.children:
+        if child.type in ("identifier", "attribute"):
+            bases.append(_text(child))
+        elif child.type == "subscript":
+            value = child.child_by_field_name("value")
+            if value is not None and value.type in ("identifier", "attribute"):
+                bases.append(_text(value))
+    return tuple(bases)
+
+
 def _extract_python(root):
     imports, defs, exports, calls = [], [], [], []
     receiver_types = {}
+    dotted_strings = []
     for node, ancestors in _iter_nodes(root):
         if node.type == "import_statement":
             imports.extend(_py_plain_imports(node))
@@ -270,7 +299,9 @@ def _extract_python(root):
             defs.append(
                 schema.def_record(kind, _text(name), _lineno(node),
                                    _end_lineno(node), parent,
-                                   decorated=decorated)
+                                   decorated=decorated,
+                                   bases=_py_bases(node)
+                                   if kind == "class" else ())
             )
         elif node.type in ("assignment", "augmented_assignment"):
             # `__all__ = [...]`: the declared public API surface.
@@ -328,7 +359,20 @@ def _extract_python(root):
                 if child.type == "identifier":
                     calls.append(schema.call_record(_text(child), None,
                                                     _lineno(child)))
-    return imports, defs, exports, calls, receiver_types
+        elif node.type == "string":
+            # "pkg.backends.redis.RedisCache": frameworks load by this
+            # string, never by import. Recorded raw; the resolver
+            # decides whether it points at a real repo file.
+            # ponytail: Python only; JS settings-string loading is not
+            # a convention worth the false-hiding risk yet.
+            content = next((c for c in node.children
+                            if c.type == "string_content"), None)
+            if content is not None:
+                text = _text(content)
+                if (_DOTTED_STRING_RE.fullmatch(text)
+                        and text not in dotted_strings):
+                    dotted_strings.append(text)
+    return imports, defs, exports, calls, receiver_types, dotted_strings
 
 
 def _py_main_guard(root):

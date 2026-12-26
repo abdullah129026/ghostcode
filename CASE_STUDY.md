@@ -122,6 +122,13 @@ Documented, not hidden:
   enumeration stops at the report cap instead of materializing
   every cycle, and quoted-name evidence for confidence scoring is
   extracted once into a set instead of a regex scan per ghost.
+  Base classes count as used by their subclasses (same file,
+  imported, or module-qualified), Django convention files inside a
+  package (`apps.py`, `admin.py`, `context_processors.py`) are
+  framework-loaded entry points, and settings-style dotted-path
+  strings (`"pkg.backends.redis.RedisCache"`) mark the resolved
+  module and named symbol used, but only when the string resolves
+  to a real repo file; a string pointing nowhere hides nothing.
 - React lifecycle methods (`render`, `getDerivedStateFromError`) now
   resolve since v2 item 2 slice 1: a method in the React lifecycle
   set is live when its class extends `React.Component` /

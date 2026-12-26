@@ -4,11 +4,12 @@ The schema version is bumped whenever a field is added, renamed, or
 removed, so old reports and the dashboard can keep reading what they know.
 """
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def file_record(path, language, loc, imports, defs, exports, calls,
-               has_main_guard=False, default_export=None, receiver_types=None):
+               has_main_guard=False, default_export=None, receiver_types=None,
+               dotted_strings=()):
     return {
         "path": path,
         "language": language,
@@ -28,6 +29,11 @@ def file_record(path, language, loc, imports, defs, exports, calls,
         # is annotated as. A variable annotated twice keeps both types;
         # when resolution is ambiguous the node stays live.
         "receiver_types": {k: list(v) for k, v in (receiver_types or {}).items()},
+        # Dotted-path string literals ("django.core.cache.backends.redis"
+        # ".RedisCache"), added in schema 6: frameworks load backends,
+        # URLconfs, and app configs by these strings, never by import.
+        # The resolver only honors ones that resolve to a real repo file.
+        "dotted_strings": list(dotted_strings),
     }
 
 
@@ -65,9 +71,9 @@ def def_record(kind, name, lineno, end_lineno, parent=None,
         # ever points at it. Added in schema 2 (Day 7 dogfood).
         "decorated": decorated,
         # Superclass expressions as written, e.g. ["React.Component"].
-        # Recorded for JS/TS classes only (GhostCode v2 item 2): the
-        # ghost detector uses them to tell a React component class
-        # from any other class. Added in schema 5.
+        # JS/TS classes (GhostCode v2 item 2, schema 5) for React
+        # component detection; Python classes too since schema 6, so a
+        # base class counts as used by its subclass.
         "bases": list(bases),
     }
 

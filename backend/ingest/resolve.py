@@ -205,7 +205,39 @@ def import_edges(root, records):
                     for parent in _parent_packages(root, target):
                         _add_file_edge(edges, seen, record["path"],
                                        parent, "package")
+        # Settings-string loading: "pkg.backends.redis.RedisCache" in a
+        # string literal is how frameworks load backends and URLconfs.
+        # Only strings resolving to a real repo file earn an edge.
+        for text in record.get("dotted_strings", ()):
+            for target, _symbol in _resolve_dotted_string(
+                    root, record, text, source_roots):
+                _add_file_edge(edges, seen, record["path"], target,
+                               "dotted-string")
+                for parent in _parent_packages(root, target):
+                    _add_file_edge(edges, seen, record["path"],
+                                   parent, "package")
     return edges
+
+
+def _resolve_dotted_string(root, record, text, source_roots):
+    """(target_path, symbol_name_or_None) hits for a dotted-path string.
+
+    Tries the longest module prefix first: "a.b.c.Thing" lands on
+    a/b/c.py plus symbol Thing when that file exists, else on a/b.py
+    only when a/b/c.py does not. A string resolving to no repo file
+    (external package, plain data) returns [] and hides nothing. The
+    module prefix needs at least two parts, matching the extractor's
+    two-dot floor.
+    """
+    parts = text.split(".")
+    for cut in range(len(parts), 1, -1):
+        targets = resolve_module(root, record["path"], "python",
+                                 ".".join(parts[:cut]), source_roots)
+        if targets:
+            rest = parts[cut:]
+            symbol = rest[0] if len(rest) == 1 else None
+            return [(target, symbol) for target in targets]
+    return []
 
 
 def _submodule_targets(root, record, module, names, source_roots):
@@ -556,7 +588,7 @@ def use_edges(root, records):
     source_roots = _source_roots(records)
     workspaces = workspace_map(root)
     for record in records:
-        named, default, _namespace = _import_bindings(root, record,
+        named, default, namespace = _import_bindings(root, record,
                                                       source_roots, workspaces)
         for _local, (target, exported) in named.items():
             hit = _resolve_name(root, by_path, target, exported, set(),
@@ -577,6 +609,32 @@ def use_edges(root, records):
                                      source_roots, workspaces)
             for target in targets:
                 for hit in _resolve_default(root, by_path, target):
+                    _add_sym_edge(edges, seen, record["path"], hit, "uses")
+        # A base class is used by its subclass: `class C(Mixin)` keeps
+        # Mixin live whether it is defined in this file, imported by
+        # name, or reached as mod.Base. Resolved like an argument
+        # reference, which is exactly what a base expression is.
+        local_defs = {}
+        for d in record["defs"]:
+            local_defs.setdefault(d["name"], []).append(d["kind"])
+        for d in record["defs"]:
+            for base in d.get("bases", ()):
+                for hit in _resolve_arg(root, by_path, record, named,
+                                        default, namespace, local_defs,
+                                        base, source_roots, workspaces):
+                    _add_sym_edge(edges, seen, record["path"], hit, "uses")
+        # The symbol half of settings-string loading: the trailing
+        # name of "pkg.backends.redis.RedisCache" is used when it
+        # resolves to a real def in the resolved module file. Other
+        # symbols in that file stay flaggable.
+        for text in record.get("dotted_strings", ()):
+            for target, symbol in _resolve_dotted_string(
+                    root, record, text, source_roots):
+                if symbol is None:
+                    continue
+                hit = _resolve_name(root, by_path, target, symbol, set(),
+                                    source_roots, workspaces)
+                if hit:
                     _add_sym_edge(edges, seen, record["path"], hit, "uses")
     return edges
 
