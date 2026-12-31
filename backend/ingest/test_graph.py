@@ -495,6 +495,39 @@ def test_default_export_of_entry_file_is_live(tmp_path):
     assert ("app/dead.tsx", "Dead") in sym_ghosts  # not an entry: still dead
 
 
+def test_next_named_entry_exports_are_live(tmp_path):
+    """Umami dogfood 2026-12-31: Next.js invokes route handlers and
+    generateMetadata by exported name, nothing imports them. A helper
+    in the same route file, a non-exported GET, and a GET exported
+    from an ordinary module stay flaggable."""
+    (tmp_path / "app" / "api").mkdir(parents=True)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "app" / "api" / "route.ts").write_text(
+        "export async function GET() {}\n"
+        "export function POST() {}\n"
+        "function helper() {}\n")
+    (tmp_path / "app" / "layout.tsx").write_text(
+        "export async function generateMetadata() {}\n"
+        "export default function Layout({c}) { return c; }\n")
+    (tmp_path / "src" / "instrumentation.ts").write_text(
+        "export function register() {}\n")
+    (tmp_path / "lib.ts").write_text(
+        "export function GET() {}\n")
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    report = detect_ghosts(records, graph)
+    sym_ghosts = {(_norm_path(s["path"]), s["name"])
+                  for s in report["symbols"]}
+    assert ("app/api/route.ts", "GET") not in sym_ghosts
+    assert ("app/api/route.ts", "POST") not in sym_ghosts
+    assert ("app/layout.tsx", "generateMetadata") not in sym_ghosts
+    assert ("src/instrumentation.ts", "register") not in sym_ghosts
+    assert ("app/api/route.ts", "helper") in sym_ghosts
+    assert ("lib.ts", "GET") in sym_ghosts
+
+
 def test_constructor_and_dts_symbols_are_live(tmp_path):
     """`constructor` is invoked by `new`, never called by name; `.d.ts`
     declarations are type-level and erased at compile time."""

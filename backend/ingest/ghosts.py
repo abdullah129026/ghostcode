@@ -12,7 +12,9 @@ Entry rules (v1, app-oriented; tuned against real repos on Day 7):
 - JS/TS: test files, root-level index.* (the bundler-convention app
   entry), framework-convention files that are never imported by name:
   Next.js App Router special files (page/layout/route/loading/error/
-  not-found/template/default/middleware), `*.config.*` tooling configs,
+  not-found/template/default/middleware, root/src instrumentation and
+  proxy) including their framework-invoked named exports (route
+  handlers, generateMetadata), `*.config.*` tooling configs,
   and `*.d.ts` type declarations (consumed by the compiler).
 - Any language: a file that defines nothing but calls things is run,
   not imported. Kept tight on purpose: a constants file with no calls
@@ -115,6 +117,49 @@ _REACT_BARE_BASES = {"Component", "PureComponent"}
 # literal; `webpack` / `generateBuildId` are usually arrow-function
 # properties and are not recorded as defs at all.
 _NEXT_CONFIG_METHODS = {"rewrites", "redirects", "headers"}
+
+
+# Next.js invokes these named exports by convention; nothing imports
+# them (Umami dogfood 2026-12-31: 158 route handlers flagged).
+_NEXT_NAMED_ENTRY_EXPORTS = {
+    "route": {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD",
+              "OPTIONS"},
+    "page": {"generateMetadata", "generateStaticParams",
+             "generateViewport"},
+    "layout": {"generateMetadata", "generateStaticParams",
+               "generateViewport"},
+    "middleware": {"middleware"},
+    "proxy": {"proxy"},
+    "instrumentation": {"register", "onRequestError"},
+}
+
+
+def _is_next_named_entry_export(path, name, record):
+    """True for a framework-invoked named export of a Next.js special
+    file. The export evidence keeps a same-named local helper, and a
+    verb exported from an ordinary module, flaggable. instrumentation
+    and proxy are only loaded from the root or src/, so the same
+    filename elsewhere stays flaggable."""
+    if name not in record.get("exports", ()):
+        return False
+    parts = _parts(path)
+    stem, dot, ext = parts[-1].rpartition(".")
+    if not dot or ext not in _JS_EXTENSIONS:
+        return False
+    if stem in ("instrumentation", "proxy") and not (
+            len(parts) == 1 or parts[:-1] == ["src"]):
+        return False
+    return name in _NEXT_NAMED_ENTRY_EXPORTS.get(stem, ())
+
+
+def _is_next_root_special(path):
+    """instrumentation/proxy at the root or in src/: Next.js loads
+    them by path, never by import."""
+    parts = _parts(path)
+    stem, dot, ext = parts[-1].rpartition(".")
+    return (dot and ext in _JS_EXTENSIONS
+            and stem in ("instrumentation", "proxy")
+            and (len(parts) == 1 or parts[:-1] == ["src"]))
 
 
 def _is_next_config_file(path):
@@ -495,7 +540,8 @@ def entry_files(records, root=None):
             entries.add(path)
         elif language in ("javascript", "typescript", "tsx") and (
                 (len(_parts(path)) == 1 and base in _JS_ROOT_ENTRIES)
-                or _is_framework_entry(base) or _is_tool_config(base)):
+                or _is_framework_entry(base) or _is_tool_config(base)
+                or _is_next_root_special(path)):
             entries.add(path)
         elif not record["defs"] and record["calls"]:
             entries.add(path)
@@ -816,6 +862,11 @@ def live_symbols(records, graph, root=None):
             # Named by tooling config (angular.json, jest setup):
             # the tool loads and runs this file; its symbols are
             # invoked by that loading, not by an import or call.
+            live.update(ids)
+        elif _is_next_named_entry_export(
+                path, name, by_path.get(path, {})):
+            # Next.js invokes route handlers, generateMetadata and
+            # friends by exported name; no import edge points at them.
             live.update(ids)
         elif (path in entries
               and by_path.get(path, {}).get("default_export") == name):
