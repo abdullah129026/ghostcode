@@ -33,15 +33,34 @@ Entry rules (v1, app-oriented; tuned against real repos on Day 7):
 - Python `__all__` names are the module's public API: live even when
   no importer in the repo names them.
 - Convention hooks the framework invokes by name: Django `Meta`
-  inner classes, Angular `ng*` lifecycle methods, DRF
+  inner classes, graphene `Arguments` inner classes (gated on a
+  graphene import in the file), Angular `ng*` lifecycle methods, DRF
   `validate_<field>` / SerializerMethodField `get_<field>` hooks
   (gated on DRF evidence in the file), and decorated JS methods.
 - Files named by tooling config (angular.json entries and
   fileReplacements, jest/vitest setupFiles, package.json jest
   setup, dotfile tool configs like `.prettierrc.js`) are entry
-  points when the caller passes the checkout root.
+  points when the caller passes the checkout root. A dotted module
+  path in a `.toml` config (a celery `--scheduler pkg.mod.Class`
+  command) names its module file the same way.
+- Files under a dot-directory (`.semgrep/`, `.claude/`, `.github/`)
+  are tooling fixtures and scripts the tool loads by path, never
+  shipped app code, so neither file nor symbols ghost.
+- `batch_load` on a DataLoader subclass is invoked by the loader
+  base class, and a public method on a `*Plugin`/`*Interface`
+  subclass whose name appears as a quoted dispatch string in
+  production source (`getattr(plugin, "account_confirmed")` style
+  registries) is invoked by that dispatch, never called by name.
+- Framework hooks gated on ancestry: django-filter `filter_*`,
+  graphene `resolve_*`, graphql-core visitor `enter`/`leave`,
+  Celery task callbacks, Django field/expression/auth/router
+  hooks, and the translation interface. Override dispatch and
+  manager chaining (`self.name()` in a base, `qs.name()` on an
+  untyped receiver) count when the name is attribute-called in
+  production and the ancestry matches; no call evidence, no pass.
 """
 
+import fnmatch
 import json
 import os
 import re
@@ -226,6 +245,103 @@ def _drf_evidence(record):
     return uses_drf, uses_smf
 
 
+def _graphene_evidence(record):
+    """True when the file imports graphene (or graphene_django).
+
+    The gate that keeps the Arguments inner-class rule honest: an
+    inner class named Arguments in a plain Python file with no
+    graphene in sight stays flaggable.
+    """
+    for imp in record.get("imports", ()):
+        module = imp.get("module") or ""
+        if module.split(".")[0] in ("graphene", "graphene_django"):
+            return True
+    return False
+
+
+def _is_dot_dir_tooling(path):
+    """True for a file under a dot-directory (.semgrep/, .claude/).
+
+    Hidden dirs hold tooling rules, agent skills, and CI scripts the
+    tool loads by path; they are not shipped application code, so
+    flagging them as dead app code is always a false positive. A
+    dotfile at the root is not a dot-directory and keeps its own
+    rules above.
+    """
+    return any(len(part) > 1 and part.startswith(".")
+               for part in _parts(path)[:-1])
+
+
+def _class_bases_by_name(records):
+    bases = {}
+    for record in records:
+        for definition in record["defs"]:
+            if definition["kind"] == "class":
+                bases.setdefault(definition["name"], set()).update(
+                    definition.get("bases") or ())
+    return bases
+
+
+def _ancestry_base_names(parent, bases_by_name):
+    """Base class names (last dotted component) above `parent`.
+
+    Transitive by class name, cycle-safe. Name collisions across
+    modules can widen the set, so callers gate on a specific method
+    name plus a specific base suffix, never on ancestry alone.
+    """
+    seen, queue = set(), [parent]
+    found = {parent.rsplit(".", 1)[-1]} if parent else set()
+    while queue:
+        name = queue.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for base in bases_by_name.get(name, ()):
+            leaf = base.rsplit(".", 1)[-1]
+            found.add(leaf)
+            queue.append(leaf)
+    return found
+
+
+_QUOTED_IDENT_RE = re.compile(r"""['"]([A-Za-z_][A-Za-z0-9_]*)['"]""")
+_DISPATCH_SCAN_EXTS = (".py", ".toml", ".json", ".yaml", ".yml")
+
+
+def _quoted_dispatch_names(root):
+    """Identifiers quoted as strings in production source/config.
+
+    Plugin registries dispatch by string name
+    (`getattr(plugin, method_name)` with `"account_confirmed"`
+    passed in), so the quoted name is the only call evidence.
+    Test files are excluded: a name quoted only in a test patch
+    target is not production dispatch. Bounded like the config
+    scan; no root, no evidence, nothing is hidden.
+    """
+    names = set()
+    if not root or not os.path.isdir(root):
+        return names
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in SKIP_DIRS and not d.startswith(".")
+            and d not in _TEST_DIRNAMES)
+        for filename in sorted(filenames):
+            if not filename.endswith(_DISPATCH_SCAN_EXTS):
+                continue
+            if _is_test_file(filename):
+                continue
+            abspath = os.path.join(dirpath, filename)
+            try:
+                if os.path.getsize(abspath) > _MAX_CONFIG_BYTES:
+                    continue
+                with open(abspath, encoding="utf-8",
+                          errors="replace") as handle:
+                    names.update(_QUOTED_IDENT_RE.findall(handle.read()))
+            except OSError:
+                continue
+    return names
+
+
 _MAX_CONFIG_BYTES = 1000000
 _MAX_CONFIG_FILES = 100
 _SOURCE_EXTS = (".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
@@ -257,7 +373,9 @@ def _config_named_entries(root, known_paths):
             is_test_config = bool(re.match(
                 r"(jest|vitest)\.config\.(js|cjs|mjs|ts|mts|cts)$",
                 filename))
-            if not (is_angular or is_package or is_test_config):
+            is_toml = filename.endswith(".toml")
+            if not (is_angular or is_package or is_test_config
+                    or is_toml):
                 continue
             seen_configs += 1
             if seen_configs > _MAX_CONFIG_FILES:
@@ -275,6 +393,23 @@ def _config_named_entries(root, known_paths):
             except OSError:
                 continue
             named = []
+            if is_toml:
+                # Dotted module paths in toml commands/settings
+                # (celery --scheduler pkg.mod.Class) load that
+                # module by string. Only prefixes resolving to a
+                # real record count; other dotted text hides
+                # nothing.
+                for dotted in re.findall(
+                        r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_]"
+                        r"[A-Za-z0-9_]*)+", text):
+                    parts = dotted.split(".")
+                    for cut in range(len(parts), 1, -1):
+                        stem = "/".join(parts[:cut])
+                        for candidate in (stem + ".py",
+                                          stem + "/__init__.py"):
+                            if candidate in known_paths:
+                                entries.add(candidate)
+                continue
             if is_angular:
                 try:
                     named = _json_strings(json.loads(text))
@@ -346,6 +481,10 @@ def entry_files(records, root=None):
         elif _is_test_file(path):
             # The test runner invokes these; no static call edge exists.
             entries.add(path)
+        elif _is_dot_dir_tooling(path):
+            # Tooling fixtures/scripts under a hidden dir, loaded
+            # by the tool by path, never imported.
+            entries.add(path)
         elif _is_framework_loaded(path):
             # Loaded by path convention (migrations, templatetags,
             # management commands, static, locale); no import edge.
@@ -363,15 +502,185 @@ def entry_files(records, root=None):
     return entries
 
 
+# Framework hook names by the ancestry that marks the framework
+# class. Each set is exact: a same-named method on a plain class
+# stays flaggable, and a differently named method on the framework
+# class stays flaggable.
+_HOOKS_BY_ANCESTRY = (
+    # graphene: ObjectType/Mutation fields resolve by name.
+    ({"ObjectType", "Interface"}, lambda n: n.startswith("resolve_")),
+    # graphql-core validation rules: visitor enter/leave hooks.
+    ({"ValidationRule"},
+     lambda n: n in ("enter", "leave")
+     or n.startswith(("enter_", "leave_"))),
+    # Celery task lifecycle callbacks.
+    ({"Task"}, lambda n: n in ("on_success", "on_failure",
+                               "on_retry", "after_return")),
+    # Django form fields.
+    ({"ChoiceField", "MultipleChoiceField", "Field", "JSONField",
+      "CharField", "IntegerField", "BooleanField"},
+     lambda n: n in ("valid_value", "to_python", "get_prep_value",
+                     "get_db_prep_save", "from_db_value")),
+    # Django query expressions and lookups.
+    ({"Expression", "IContains", "SearchVectorCombinable"},
+     lambda n: n in ("as_sql", "as_postgresql", "as_mysql",
+                     "as_sqlite", "as_oracle",
+                     "get_source_expressions",
+                     "set_source_expressions", "_combine")),
+    # Django auth backends and user/permission mixins.
+    ({"BaseBackend", "AbstractBaseUser", "PermissionsMixin"},
+     lambda n: n in ("authenticate", "get_user", "get_short_name",
+                     "get_full_name", "natural_key", "has_perm",
+                     "has_perms", "has_module_perms",
+                     "get_group_permissions", "get_all_permissions",
+                     "get_user_permissions", "_get_group_permissions",
+                     "_get_user_permissions")),
+    # Duck-typed auth interface on a model (App.has_perms and kin):
+    # Django calls these on whatever user-like object it is handed.
+    ({"Model"},
+     lambda n: n in ("has_perm", "has_perms", "has_module_perms",
+                     "get_group_permissions", "get_all_permissions",
+                     "get_user_permissions")),
+    ({"ASGIHandler", "WSGIHandler"}, lambda n: n == "handle"),
+    ({"LazyObject"}, lambda n: n == "_setup"),
+    ({"BaseTokenGenerator"}, lambda n: n == "_make_hash_value"),
+    # Translation interface: subclasses fill these in, callers call
+    # them on the base type.
+    ({"Translation"},
+     lambda n: n in ("get_translated_keys",
+                     "get_translated_object_id",
+                     "get_translation_context")),
+)
+
+# Names too generic for attribute-call evidence to mean anything:
+# every dict and cache has a clear(), every app config a ready().
+_GENERIC_METHOD_NAMES = {"clear", "size", "ready", "enabled",
+                         "reset", "delete", "save", "close", "open",
+                         "get", "set", "add", "remove", "update"}
+
+# Django database router hooks: no base class to gate on, so the
+# exact names plus a django import in the file are the gate.
+_ROUTER_HOOKS = {"db_for_read", "db_for_write", "allow_relation",
+                 "allow_migrate"}
+
+
+def _def_bases(record, name, parent):
+    for definition in record.get("defs", ()):
+        if (definition["kind"] == "class"
+                and definition["name"] == name
+                and definition.get("parent") == parent):
+            return definition.get("bases") or ()
+    return ()
+
+
+def _file_contains(root, path, needle):
+    try:
+        with open(os.path.join(root, path), encoding="utf-8",
+                  errors="replace") as handle:
+            return needle in handle.read()
+    except OSError:
+        return False
+
+
+def _is_convention_method(name, ancestry, dispatch_names, record):
+    """True for a framework-invoked method, gated on ancestry."""
+    if name in ("batch_load", "batch_load_fn") and any(
+            base.endswith("Loader") for base in ancestry):
+        return True
+    if (not name.startswith("_") and name in dispatch_names
+            and any(base.endswith(("Plugin", "Interface"))
+                    for base in ancestry)):
+        return True
+    if "FilterSet" in ancestry and (
+            name.startswith("filter_") or name in dispatch_names):
+        # django-filter invokes filter_<field> by convention, and
+        # other methods by the quoted method="name" declaration.
+        return True
+    if name in _ROUTER_HOOKS and any(
+            (imp.get("module") or "").split(".")[0] == "django"
+            for imp in record.get("imports", ())):
+        return True
+    return any(ancestry & bases and matches(name)
+               for bases, matches in _HOOKS_BY_ANCESTRY)
+
+
 def live_symbols(records, graph, root=None):
     """Symbol node ids that are live regardless of incoming edges."""
     index = graph.graph.get("symbol_index", {})
     by_path = {r["path"]: r for r in records}
-    tests = {path for path in by_path if _is_test_file(path)}
+    tests = {path for path in by_path
+             if _is_test_file(path)
+             or _parts(path)[-1] == "conftest.py"}
     entries = entry_files(records, root)
     config_entries = _config_named_entries(root, set(by_path))
     react_components = _react_component_classes(records)
-    live = set()
+    bases_by_name = _class_bases_by_name(records)
+    dispatch_names = _quoted_dispatch_names(root)
+    # Per-node convention hooks, precomputed so the elif chain below
+    # only claims symbols that truly match: a quoted method on a
+    # plain class must still fall through to the decorated/export
+    # rules instead of being claimed and then dropped.
+    # Attribute-call evidence from production records: `x.name()`
+    # somewhere, receiver type unknown. Combined with an override
+    # or a manager/model ancestry below, it is the call form these
+    # methods are normally invoked through.
+    attr_call_names = {
+        call["name"] for record in records
+        if not _is_test_file(record["path"])
+        for call in record.get("calls", ())
+        if call.get("receiver") is not None}
+    classes_defining = {}
+    for record in records:
+        for definition in record["defs"]:
+            if definition["kind"] == "method" and definition.get(
+                    "parent"):
+                classes_defining.setdefault(
+                    definition["name"], set()).add(
+                        definition["parent"])
+    convention_live = set()
+    for (path, kind, name), ids in index.items():
+        if kind != "method" or by_path.get(path, {}).get(
+                "language") != "python":
+            continue
+        record = by_path.get(path, {})
+        for sid in ids:
+            parent = graph.nodes[sid].get("parent")
+            ancestry = _ancestry_base_names(parent, bases_by_name)
+            if _is_convention_method(name, ancestry, dispatch_names,
+                                     record):
+                convention_live.add(sid)
+            elif (name.startswith("preprocess_")
+                  and name[11:].isupper() and root
+                  and _file_contains(root, path, "preprocess_{")):
+                # getattr(self, f"preprocess_{format}") dispatch:
+                # the f-string prefix in the same file is the
+                # evidence; an uppercase-suffix helper without it
+                # stays flaggable.
+                convention_live.add(sid)
+            elif (name in attr_call_names
+                  and ("_" in name
+                       or (ancestry & {"QuerySet", "Manager"}
+                           and name not in _GENERIC_METHOD_NAMES))
+                  and (ancestry & {"QuerySet", "Manager", "Model",
+                                   "BasePlugin"}
+                       or (ancestry - {parent})
+                       & classes_defining.get(name, set()))):
+                # Override dispatch and manager chaining: the base
+                # class calls `self.name()`, or callers chain
+                # `Model.objects.name()` / `qs.name()` on an untyped
+                # receiver, so no resolved edge points at the
+                # override. The name being called on an attribute
+                # somewhere in production, plus the ancestry, is
+                # the evidence. A same-named method with no call
+                # evidence anywhere stays flaggable.
+                convention_live.add(sid)
+    # Decorated defs are live unconditionally, added before the
+    # elif chain: a subset rule above (convention hooks, Meta,
+    # Arguments) claiming some same-name nodes in a file must not
+    # block the decorated rule for the rest.
+    live = {node for node, attrs in graph.nodes(data=True)
+            if attrs.get("kind") == "symbol"
+            and attrs.get("decorated")}
     for (path, _kind, name), ids in index.items():
         if name.startswith("__") and name.endswith("__") and len(name) > 4:
             # Dunders are invoked by the runtime, never called by name.
@@ -406,6 +715,23 @@ def live_symbols(records, graph, root=None):
             # Meta is not a convention and stays flaggable.
             live.update(sid for sid in ids
                         if graph.nodes[sid].get("parent"))
+        elif (_kind == "class" and name == "Arguments"
+              and by_path.get(path, {}).get("language") == "python"):
+            # graphene reads a Mutation's inner Arguments class by
+            # convention to build the input fields; nothing imports
+            # it. Per node, gated on a graphene import in the file
+            # or a Mutation ancestry for the parent (the mutation
+            # base often lives in another module, so the file itself
+            # may never import graphene): a top-level Arguments, or
+            # one inside a plain class, stays flaggable.
+            live.update(
+                sid for sid in ids
+                if graph.nodes[sid].get("parent")
+                and (_graphene_evidence(by_path.get(path, {}))
+                     or any(base.endswith("Mutation") for base in
+                            _ancestry_base_names(
+                                graph.nodes[sid].get("parent"),
+                                bases_by_name))))
         elif (_kind == "method" and name in _ANGULAR_LIFECYCLE_METHODS
               and by_path.get(path, {}).get("language")
               in ("javascript", "typescript", "tsx")):
@@ -426,9 +752,38 @@ def live_symbols(records, graph, root=None):
             # Gated on SerializerMethodField evidence in the file, so
             # an ordinary get_* helper elsewhere stays flaggable.
             live.update(ids)
+        elif _is_dot_dir_tooling(path):
+            # Tooling under a hidden dir: the tool invokes these
+            # by path, no import or call edge points at them.
+            live.update(ids)
+        elif any(sid in convention_live for sid in ids):
+            # DataLoader batch_load and plugin/interface dispatch
+            # by quoted string name, precomputed per node above.
+            live.update(sid for sid in ids if sid in convention_live)
         elif path in tests:
             # Test functions are discovered by the runner, not called
             # in code; without this every test would be a ghost.
+            live.update(ids)
+        elif (_kind == "class" and name in dispatch_names
+              and any("Model" in _ancestry_base_names(
+                  name, bases_by_name) for _sid in ids)):
+            # Named by a quoted string in production source, the
+            # Django through="PromotionRule_Variants" shape: the
+            # framework resolves the model by that name. A quoted
+            # plain class with no model ancestry stays flaggable.
+            live.update(ids)
+        elif _kind == "class" and any(
+                graph.nodes[sid].get("parent")
+                and any(base.rsplit(".", 1)[-1] == name and "." in base
+                        for base in _def_bases(by_path.get(path, {}),
+                                               name,
+                                               graph.nodes[sid].get(
+                                                   "parent")))
+                for sid in ids):
+            # Nested-class override: `class Spec(NpmSpec): class
+            # Parser(NpmSpec.Parser)` replaces the base's inner
+            # class, which the base reads by convention. A plain
+            # inner class with no such base stays flaggable.
             live.update(ids)
         elif _is_framework_loaded(path):
             # Framework-loaded by path (migrations, templatetags,
@@ -470,38 +825,192 @@ def live_symbols(records, graph, root=None):
     return live
 
 
-def detect_ghosts(records, graph, root=None):
+_SUPPRESS_RE = re.compile(r"(?:#|//)\s*ghostcode:\s*ignore\b")
+
+
+def _suppressed_lines(root, path, cache):
+    """1-based lines carrying a `ghostcode: ignore` comment."""
+    if path not in cache:
+        lines = set()
+        if root:
+            try:
+                with open(os.path.join(root, path), encoding="utf-8",
+                          errors="replace") as handle:
+                    for number, line in enumerate(handle, 1):
+                        if _SUPPRESS_RE.search(line):
+                            lines.add(number)
+            except OSError:
+                pass
+        cache[path] = lines
+    return cache[path]
+
+
+def _matches_any(value, patterns):
+    return any(fnmatch.fnmatch(value or "", pattern)
+               for pattern in patterns)
+
+
+def _reachable_files(graph, entries):
+    """Files reachable from entry points via resolved imports."""
+    reachable = {file_id(path) for path in entries}
+    queue = list(reachable)
+    while queue:
+        node = queue.pop()
+        if not graph.has_node(node):
+            continue
+        for _src, dst, data in graph.out_edges(node, data=True):
+            if (data.get("type") == "imports_resolved"
+                    and dst not in reachable):
+                reachable.add(dst)
+                queue.append(dst)
+    return reachable
+
+
+def _report_entry(node, attrs, reason):
+    return {"id": node, "path": attrs.get("file"),
+            "kind": attrs.get("sym_kind"), "name": attrs.get("name"),
+            "reason": reason}
+
+
+def _same_file_dead_callers(record, name, node, dead, node_by_def):
+    """Dead same-file symbols enclosing every call site of `name`.
+
+    Call edges are file -> symbol, so which symbol calls a same-file
+    helper only exists in call-site lines against def spans. Returns
+    the enclosing dead symbols' names, or None when any site may run
+    live: module/class-body sites run at import, a site on a def
+    line is ambiguous (default argument vs one-line body), and a
+    site inside a symbol not already known dead blocks. Recursion
+    alone does not keep a symbol alive.
+    # ponytail: name-matched sites; mutual recursion with no ghost
+    # entry and dead callers in other reachable files stay missed,
+    # a false negative in the safe direction.
+    """
+    sites = [call for call in record.get("calls", ())
+             if call.get("name") == name
+             or name in call.get("args", ())]
+    if not sites:
+        return None
+    callers = set()
+    for site in sites:
+        line = site.get("lineno") or 0
+        enclosing = [d for d in record.get("defs", ())
+                     if d["lineno"] < line <= (d.get("end_lineno") or 0)]
+        if not enclosing:
+            return None
+        inner = max(enclosing, key=lambda d: d["lineno"])
+        if inner["kind"] == "class":
+            return None
+        owner = node_by_def.get(
+            (record["path"], inner["lineno"], inner["name"]))
+        if owner == node:
+            continue
+        if owner not in dead:
+            return None
+        callers.add(inner["name"])
+    return sorted(callers) or None
+
+
+def detect_ghosts(records, graph, root=None, config=None):
     """Return the versioned ghost report for a resolved graph.
 
     root, when given, is the checkout the records came from: tooling
     config inside it (angular.json, jest setup) names entry points
-    no import ever points at.
+    no import ever points at, and `ghostcode: ignore` suppression
+    comments are read from its sources. config is the
+    [tool.ghostcode] dict (ingest.config.load_config): exclude path
+    globs and ignore_names symbol globs silence known false
+    positives. chain_dead is a separate, lower-confidence tier:
+    symbols with callers, but every caller is unreachable from any
+    entry point (caller and own file unreachable, or same-file
+    call sites only inside already-dead symbols), so deleting the
+    ghosts above them orphans them next. Entry-set completeness is
+    load-bearing there, which is why it never merges into symbols.
     """
+    config = config or {}
+    exclude = config.get("exclude", ())
+    ignore_names = config.get("ignore_names", ())
     entries = entry_files(records, root)
     live = live_symbols(records, graph, root)
-    files, symbols = [], []
+    reachable = _reachable_files(graph, entries)
+    suppressed = {}
+    files, symbols, chain_dead = [], [], []
     for record in records:
-        if record["path"] in entries:
+        path = record["path"]
+        if path in entries or _matches_any(path, exclude):
             continue
-        fid = file_id(record["path"])
+        # A suppression comment in the file header silences the
+        # whole file; one on a def line silences that symbol below.
+        if any(line <= 5
+               for line in _suppressed_lines(root, path, suppressed)):
+            continue
+        fid = file_id(path)
         incoming = [d for _, _, d in graph.in_edges(fid, data=True)]
         if not any(d.get("type") == "imports_resolved" for d in incoming):
             files.append({
-                "path": record["path"],
+                "path": path,
                 "reason": "no incoming imports and not an entry point",
             })
+    candidates = []
     for node, attrs in graph.nodes(data=True):
         if attrs.get("kind") != "symbol" or node in live:
             continue
-        incoming = [d for _, _, d in graph.in_edges(node, data=True)]
-        if not any(d.get("type") in ("call", "uses") for d in incoming):
-            symbols.append({
-                "id": node,
-                "path": attrs.get("file"),
-                "kind": attrs.get("sym_kind"),
-                "name": attrs.get("name"),
-                "reason": "no incoming calls or named imports",
-            })
+        path, name = attrs.get("file"), attrs.get("name")
+        if (_matches_any(path, exclude)
+                or _matches_any(name, ignore_names)):
+            continue
+        lines = _suppressed_lines(root, path, suppressed)
+        lineno = attrs.get("lineno") or 0
+        if lineno in lines or lineno - 1 in lines:
+            continue
+        callers = [src for src, _dst, d in graph.in_edges(node, data=True)
+                   if d.get("type") in ("call", "uses")]
+        candidates.append((node, attrs, callers))
+    dead = {node for node, _attrs, callers in candidates if not callers}
+    remaining = []
+    for node, attrs, callers in candidates:
+        path = attrs.get("file")
+        if not callers:
+            symbols.append(_report_entry(
+                node, attrs, "no incoming calls or named imports"))
+        elif (file_id(path) not in reachable
+                and all(src not in reachable for src in callers)):
+            caller_paths = sorted(
+                {graph.nodes[src].get("path") or src for src in callers})
+            chain_dead.append(_report_entry(
+                node, attrs, "only called from unreachable file(s): "
+                + ", ".join(caller_paths)))
+            dead.add(node)
+        else:
+            remaining.append((node, attrs, callers))
+    # Same-file chain: the file is reachable, but every call site
+    # sits inside a symbol already known dead. Fixpoint so a dead
+    # chain of any depth in one file surfaces in one report.
+    by_path = {record["path"]: record for record in records}
+    node_by_def = {(attrs.get("file"), attrs.get("lineno"),
+                    attrs.get("name")): node
+                   for node, attrs in graph.nodes(data=True)
+                   if attrs.get("kind") == "symbol"}
+    progressed = True
+    while progressed:
+        progressed = False
+        for item in list(remaining):
+            node, attrs, callers = item
+            path, name = attrs.get("file"), attrs.get("name")
+            if set(callers) != {file_id(path)}:
+                continue
+            owners = _same_file_dead_callers(
+                by_path.get(path, {}), name, node, dead, node_by_def)
+            if owners:
+                chain_dead.append(_report_entry(
+                    node, attrs,
+                    "only called from dead symbol(s) in same file: "
+                    + ", ".join(owners)))
+                dead.add(node)
+                remaining.remove(item)
+                progressed = True
     files.sort(key=lambda f: f["path"])
     symbols.sort(key=lambda s: (s["path"] or "", s["name"] or ""))
-    return {"schema": schema.SCHEMA_VERSION, "files": files, "symbols": symbols}
+    chain_dead.sort(key=lambda s: (s["path"] or "", s["name"] or ""))
+    return {"schema": schema.SCHEMA_VERSION, "files": files,
+            "symbols": symbols, "chain_dead": chain_dead}

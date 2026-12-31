@@ -29,7 +29,9 @@ Known residual risk, stated plainly: the sandbox does not isolate the
 network (no netns without privileges on the free tier), so dependency
 installs and test runs can reach the internet and the API on
 localhost. A detached grandchild that setsid()s keeps its job UID
-(and its rlimits) but cannot cross into the API or another job. The
+until the launcher reaps every process of that UID at job end; the
+UID slot is released only after a successful reap, so a survivor
+cannot inherit the next job that reuses the UID. The
 upgrade path is a real container boundary (Docker/gVisor) when the
 project outgrows $0. See docs/adr/0001-auto-pr-sandbox.md.
 """
@@ -87,6 +89,26 @@ def _release_uid(uid) -> None:
         return
     with _uid_lock:
         _uids_in_use.discard(uid)
+
+
+def _reap_uid(ctx) -> bool:
+    """Kill surviving job-UID processes via the launcher (the API user
+    cannot signal another UID). False means the slot stays allocated:
+    leaking a slot is safe, reusing a live UID is not."""
+    try:
+        proc = subprocess.run(
+            [ctx["launcher"], str(ctx["uid"]), ctx["root"], ctx["home"],
+             "--reap", "--", "/bin/true"],
+            check=False, capture_output=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        log.warning("sandbox reap failed uid=%s", ctx["uid"])
+        return False
+    if proc.returncode != 0:
+        log.warning("sandbox reap failed uid=%s rc=%s",
+                    ctx["uid"], proc.returncode)
+        return False
+    return True
 
 
 def _wrap(argv: list, ctx, prepare: bool = False) -> list:
@@ -385,5 +407,6 @@ def run_tests(root: str) -> tuple[bool, str, str]:
         log.info("sandbox finished runner=%s passed=%s", runner, proc.returncode == 0)
         return proc.returncode == 0, summary, tail
     finally:
-        _release_uid(uid)
+        if ctx is None or _reap_uid(ctx):
+            _release_uid(uid)
         shutil.rmtree(home, ignore_errors=True)

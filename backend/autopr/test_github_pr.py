@@ -432,3 +432,21 @@ def test_git_state_snapshot_restores_tampering(origin, tmp_path):
     ref.write_text("0" * 40 + "\n")
     with pytest.raises(GitError):
         github_pr.restore_git_state(dest, state)
+
+
+def test_git_state_restore_never_follows_symlinks(origin, tmp_path):
+    """A .git/config symlink planted by test code must not turn the
+    restore into a write into the symlink target (another job)."""
+    dest = str(tmp_path / "clone")
+    _clone(f"file://{origin}", dest)
+    create_delete_commit(dest, [{"path": "dead.py", "loc": 1}], "ghostcode/t")
+    state = github_pr.snapshot_git_state(dest)
+    victim = tmp_path / "victim-config"
+    victim.write_text("victim\n")
+    config = Path(dest) / ".git" / "config"
+    config.unlink()
+    config.symlink_to(victim)
+    github_pr.restore_git_state(dest, state)
+    assert victim.read_text() == "victim\n"
+    assert not config.is_symlink()
+    assert config.read_bytes() == state["files"]["config"]

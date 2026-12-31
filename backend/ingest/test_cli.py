@@ -14,8 +14,10 @@ FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
 PY_APP = os.path.join(FIXTURES, "py_app")
 
 
-def _run(capsys, argv):
-    assert cli.main(argv) == 0
+def _run(capsys, argv, expect=0):
+    # Exit 3 = ghosts found (CI contract, 2026-12-31); data-dump
+    # modes and clean repos exit 0, bad input exits 2.
+    assert cli.main(argv) == expect
     return json.loads(capsys.readouterr().out)
 
 
@@ -34,13 +36,13 @@ def test_main_symbols_flag_prints_raw_records(capsys):
 
 
 def test_main_ghosts_flag_prints_ghost_report(capsys):
-    payload = _run(capsys, [PY_APP, "--ghosts"])
+    payload = _run(capsys, [PY_APP, "--ghosts"], expect=3)
     assert payload["schema"] == schema.SCHEMA_VERSION
     assert [f["path"] for f in payload["files"]] == ["truly_dead.py"]
 
 
 def test_main_report_flag_prints_full_report(capsys):
-    payload = _run(capsys, [PY_APP, "--report"])
+    payload = _run(capsys, [PY_APP, "--report"], expect=3)
     assert payload["schema"] == 2
     assert payload["summary"]["files"] > 0
     assert payload["summary"]["ghost_files"] == 1
@@ -57,7 +59,7 @@ def test_main_report_previous_flag_carries_diff(tmp_path, capsys):
         'from live import run\n\nif __name__ == "__main__":\n    run()\n')
     (repo / "live.py").write_text("def run():\n    print('live')\n")
     (repo / "dead.py").write_text("VALUE = 42\n")
-    before = _run(capsys, [str(repo), "--report"])
+    before = _run(capsys, [str(repo), "--report"], expect=3)
     prev = tmp_path / "prev.json"
     prev.write_text(json.dumps(before))
     (repo / "dead.py").unlink()

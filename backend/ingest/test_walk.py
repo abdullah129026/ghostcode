@@ -54,3 +54,13 @@ def test_walk_raises_when_repo_exceeds_file_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(walk, "MAX_FILES", 2)
     with pytest.raises(walk.WalkError, match="file analysis cap"):
         walk.walk_repo(str(tmp_path))
+
+
+def test_walk_skips_symlinked_files(tmp_path):
+    outside = tmp_path / "outside.py"
+    outside.write_text("def secret():\n    return 1\n")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "real.py").write_text("def real():\n    return 1\n")
+    (repo / "evil.py").symlink_to(outside)
+    assert [rel for rel, _, _ in walk.walk_repo(str(repo))] == ["real.py"]

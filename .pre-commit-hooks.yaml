@@ -1,0 +1,7 @@
+- id: ghostcode
+  name: GhostCode dead-code check
+  # Needs backend/ on PYTHONPATH until GhostCode ships as a package.
+  entry: python -m ingest.cli . --ghosts
+  language: system
+  pass_filenames: false
+  always_run: true

@@ -42,6 +42,8 @@ def walk_repo(root):
             if language is None:
                 continue
             abspath = os.path.join(dirpath, filename)
+            if os.path.islink(abspath):
+                continue  # never read through a symlink out of the clone
             if os.path.getsize(abspath) > MAX_FILE_BYTES:
                 continue
             found.append((os.path.relpath(abspath, root), abspath, language))

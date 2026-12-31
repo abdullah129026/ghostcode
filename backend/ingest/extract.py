@@ -350,10 +350,18 @@ def _extract_python(root):
         elif node.type in ("dictionary", "list", "tuple", "set"):
             # {'zip': ZipArchive}, [Handler]: names held as values in
             # a container are used. Nested containers arrive as their
-            # own nodes; string keys are data, never references.
+            # own nodes; string keys are data, never references. A
+            # name or attribute key ({Handler: 1},
+            # {Color.RED.value: 1}) is a reference like any value.
             for child in node.children:
-                value = (child.child_by_field_name("value")
-                         if child.type == "pair" else child)
+                if child.type == "pair":
+                    key = child.child_by_field_name("key")
+                    if key is not None:
+                        for ref in _py_direct_refs(key):
+                            _record_ref(calls, ref, _lineno(key))
+                    value = child.child_by_field_name("value")
+                else:
+                    value = child
                 if value is not None:
                     for ref in _py_direct_refs(value):
                         _record_ref(calls, ref, _lineno(value))
@@ -384,9 +392,10 @@ def _extract_python(root):
                     _record_ref(calls, ref, _lineno(child))
         elif node.type == "type":
             # `def f(req: CodeRequest)`: names in type position are
-            # references. Nested types (Optional[X]) arrive as their own
-            # `type` nodes, so direct children suffice.
-            for child in node.children:
+            # references, including inside unions and generics
+            # (`brand: Brand | None`, `dict[str, Handler]`), where
+            # the identifier is nested below the type node.
+            for child, _anc in _iter_nodes(node):
                 if child.type == "identifier":
                     calls.append(schema.call_record(_text(child), None,
                                                     _lineno(child)))
@@ -495,19 +504,41 @@ def _record_ref(calls, ref, lineno):
 def _py_direct_refs(node):
     """[dotted name] when node itself is a name reference, else [].
     Containers are handled by their own node visit, so this never
-    recurses: one reference, one record."""
+    recurses into them. Parenthesized values, union aliases
+    (`Alias = A | B`), and subscripted generics held as values
+    (`Annotated[A | B, Field()]`, `WithAnnotations[Stock, Extra]`)
+    are references to every name they hold."""
     if node.type == "identifier":
         return [_text(node)]
     if node.type == "attribute":
         return [_py_dotted(node)]
+    if node.type == "parenthesized_expression":
+        refs = []
+        for child in node.children:
+            refs.extend(_py_direct_refs(child))
+        return refs
+    if node.type == "binary_operator":
+        refs = []
+        for side in ("left", "right"):
+            child = node.child_by_field_name(side)
+            if child is not None:
+                refs.extend(_py_direct_refs(child))
+        return refs
+    if node.type == "subscript":
+        refs = []
+        for child in node.children:
+            if child.type in ("identifier", "attribute",
+                              "parenthesized_expression",
+                              "binary_operator", "subscript"):
+                refs.extend(_py_direct_refs(child))
+        return refs
     return []
 
 
 def _py_arg_refs(node):
-    if node.type == "identifier":
-        return [_text(node)]
-    if node.type == "attribute":
-        return [_py_dotted(node)]
+    if node.type in ("identifier", "attribute", "binary_operator",
+                     "subscript"):
+        return _py_direct_refs(node)
     if node.type == "keyword_argument":
         value = node.child_by_field_name("value")
         return _py_arg_refs(value) if value is not None else []

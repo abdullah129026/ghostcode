@@ -4,7 +4,7 @@ The schema version is bumped whenever a field is added, renamed, or
 removed, so old reports and the dashboard can keep reading what they know.
 """
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8  # 8: ghost report carries chain_dead tier
 
 
 def file_record(path, language, loc, imports, defs, exports, calls,

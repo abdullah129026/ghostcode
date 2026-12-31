@@ -384,3 +384,25 @@ def test_launcher_drops_to_per_job_uid(tmp_path, monkeypatch):
         _shutil.rmtree(home, ignore_errors=True)
         if os.path.exists(canary):
             os.remove(canary)
+
+
+def test_reap_uid_invokes_launcher_and_reports_failure(monkeypatch):
+    calls = []
+
+    class _Proc:
+        returncode = 0
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return _Proc()
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    ctx = {"launcher": "/launcher", "uid": 20000,
+           "root": "/tmp/ghostcode-pr-x", "home": "/tmp/ghostcode-sandbox-home-x"}
+    assert sandbox._reap_uid(ctx) is True
+    assert calls == [["/launcher", "20000", "/tmp/ghostcode-pr-x",
+                      "/tmp/ghostcode-sandbox-home-x",
+                      "--reap", "--", "/bin/true"]]
+
+    _Proc.returncode = 126
+    assert sandbox._reap_uid(ctx) is False

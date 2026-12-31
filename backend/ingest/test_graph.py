@@ -1746,6 +1746,38 @@ def test_convention_hooks_are_not_ghosts(tmp_path):
     assert ("widget.component.ts", "ngHelper") in symbols
 
 
+def test_graphene_arguments_inner_class_is_not_a_ghost(tmp_path):
+    """graphene reads a Mutation's inner Arguments class by convention;
+    nothing imports it, so it is live. Controls: an inner Arguments
+    in a file with no graphene import, and a top-level Arguments in
+    a graphene file, both stay ghosts."""
+    _write_file(tmp_path, "mutations.py",
+                "import graphene\n"
+                "\n"
+                "class CreateThing(graphene.Mutation):\n"
+                "    class Arguments:\n"
+                "        name = graphene.String()\n"
+                "\n"
+                "class Arguments:\n"
+                "    pass\n")
+    _write_file(tmp_path, "plain.py",
+                "class Plain:\n"
+                "    class Arguments:\n"
+                "        pass\n")
+    _files, symbols = _ghost_sets(tmp_path)
+    assert ("mutations.py", "Arguments") in symbols
+    assert ("plain.py", "Arguments") in symbols
+    # Exactly two Arguments ghosts (the two controls); the inner
+    # graphene one is live, which the set above would hide.
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    args = [s for s in detect_ghosts(records, graph)["symbols"]
+            if s["name"] == "Arguments"]
+    assert len(args) == 2
+
+
 def test_config_named_files_are_entry_points(tmp_path):
     """Files named by tooling config are entry points: angular.json
     browser/polyfills/fileReplacements, jest setupFilesAfterEnv, and
@@ -1790,3 +1822,248 @@ def test_config_named_files_are_entry_points(tmp_path):
                 "ui/setup-jest.ts", ".prettierrc.js"):
         assert rel not in files, rel
     assert "ui/src/orphan.ts" in files
+
+
+def test_saleor_false_positive_classes_are_not_ghosts(tmp_path):
+    """Saleor daily run classes: dataloader batch_load, plugin
+    dispatch by quoted name, dot-dir tooling, toml dotted paths.
+    Controls: batch_load on a plain class, an unquoted plugin
+    helper, a quoted method on a plain class, a private plugin
+    method, and a plain unused module all stay ghosts."""
+    _write_file(tmp_path, "loaders.py",
+                "class DataLoader:\n"
+                "    def batch_load(self, keys):\n"
+                "        raise NotImplementedError\n"
+                "\n"
+                "class UserLoader(DataLoader):\n"
+                "    def batch_load(self, keys):\n"
+                "        return list(keys)\n"
+                "\n"
+                "class Plain:\n"
+                "    def batch_load(self, keys):\n"
+                "        return list(keys)\n"
+                "    def account_confirmed(self, user):\n"
+                "        return user\n")
+    _write_file(tmp_path, "plugins.py",
+                "class BasePlugin:\n"
+                "    pass\n"
+                "\n"
+                "class WebhookPlugin(BasePlugin):\n"
+                "    def account_confirmed(self, user):\n"
+                "        return user\n"
+                "    def unquoted_helper(self):\n"
+                "        return 1\n"
+                "    def _private_hook(self):\n"
+                "        return 2\n"
+                "\n"
+                "def dispatch(plugin):\n"
+                "    return getattr(plugin, \"account_confirmed\")\n"
+                "    return getattr(plugin, \"_private_hook\")\n")
+    _write_file(tmp_path, ".semgrep/rules/bad.py",
+                "def rule_fixture():\n    return 1\n")
+    _write_file(tmp_path, "app/schedulers.py",
+                "class DatabaseScheduler:\n"
+                "    def tick(self):\n"
+                "        return 1\n")
+    _write_file(tmp_path, "pyproject.toml",
+                "[tool.demo]\n"
+                "cmd = \"celery --scheduler "
+                "app.schedulers.DatabaseScheduler\"\n")
+    _write_file(tmp_path, "app/orphan.py",
+                "def orphan_fn():\n    return 1\n")
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    report = detect_ghosts(records, graph, root=root)
+    files = {_norm_path(f["path"]) for f in report["files"]}
+    symbols = {(_norm_path(s["path"]), s["name"])
+               for s in report["symbols"]}
+    assert ".semgrep/rules/bad.py" not in files
+    assert (".semgrep/rules/bad.py", "rule_fixture") not in symbols
+    assert "app/schedulers.py" not in files
+    assert ("app/schedulers.py", "DatabaseScheduler") not in symbols
+    assert ("plugins.py", "account_confirmed") not in symbols
+    assert ("plugins.py", "unquoted_helper") in symbols
+    assert ("plugins.py", "_private_hook") in symbols
+    assert ("loaders.py", "account_confirmed") in symbols
+    assert "app/orphan.py" in files
+    assert ("app/orphan.py", "orphan_fn") in symbols
+    # Exactly one batch_load ghost: DataLoader's own definition is
+    # live by the same convention, UserLoader's is live, Plain's
+    # control stays. The set above would hide duplicates.
+    batch = [s for s in report["symbols"] if s["name"] == "batch_load"]
+    assert len(batch) == 1
+    assert _norm_path(batch[0]["path"]) == "loaders.py"
+
+
+def test_saleor_round_two_false_positive_classes(tmp_path):
+    """Saleor round two: framework hooks gated on ancestry
+    (django-filter, graphene resolve, visitor, celery, Django
+    auth/expression/router, translation), override dispatch and
+    manager chaining with attribute-call evidence, union/subscript
+    value references, class attribute access, Mutation Arguments
+    without a graphene import, conftest symbols, nested-class
+    override. Controls: same names on plain classes, a queryset
+    method nobody calls, and a plain inner class stay ghosts."""
+    _write_file(tmp_path, "hooks.py",
+                "import django\n"
+                "\n"
+                "class FilterSet:\n"
+                "    pass\n"
+                "\n"
+                "class ThingFilter(FilterSet):\n"
+                "    search = 'thing_filter_search'\n"
+                "    def filter_is_live(self, qs, name, value):\n"
+                "        return qs\n"
+                "    def thing_filter_search(self, qs, name, value):\n"
+                "        return qs\n"
+                "    def helper_method(self):\n"
+                "        return 1\n"
+                "\n"
+                "class ObjectType:\n"
+                "    pass\n"
+                "\n"
+                "class Queries(ObjectType):\n"
+                "    def resolve_thing(self, info):\n"
+                "        return 1\n"
+                "\n"
+                "class ValidationRule:\n"
+                "    pass\n"
+                "\n"
+                "class CostRule(ValidationRule):\n"
+                "    def enter_Field(self, node, *_a):\n"
+                "        return node\n"
+                "    def leave(self, node, *_a):\n"
+                "        return node\n"
+                "\n"
+                "class Task:\n"
+                "    pass\n"
+                "\n"
+                "class ExportTask(Task):\n"
+                "    def on_success(self, retval, task_id, args, kwargs):\n"
+                "        return retval\n"
+                "\n"
+                "class Router:\n"
+                "    def db_for_write(self, model, **hints):\n"
+                "        return 'default'\n"
+                "\n"
+                "class Translation:\n"
+                "    def get_translated_keys(self):\n"
+                "        return {}\n"
+                "\n"
+                "class ThingTranslation(Translation):\n"
+                "    def get_translated_keys(self):\n"
+                "        return {'name': self.name}\n")
+    _write_file(tmp_path, "plain.py",
+                "class Plain:\n"
+                "    def filter_is_live(self, qs, name, value):\n"
+                "        return qs\n"
+                "    def resolve_thing(self, info):\n"
+                "        return 2\n"
+                "    def on_success(self, *args):\n"
+                "        return 3\n"
+                "    def db_for_write(self, model, **hints):\n"
+                "        return 'other'\n")
+    _write_file(tmp_path, "plain_router.py",
+                "class Router:\n"
+                "    def db_for_read(self, model, **hints):\n"
+                "        return 'default'\n")
+    _write_file(tmp_path, "models.py",
+                "class QuerySet:\n"
+                "    pass\n"
+                "\n"
+                "class ThingQuerySet(QuerySet):\n"
+                "    def visible_to_user(self, user):\n"
+                "        return self\n"
+                "    def never_called_qs_method(self):\n"
+                "        return self\n"
+                "\n"
+                "class Sortable:\n"
+                "    def get_ordering_queryset(self):\n"
+                "        raise NotImplementedError\n"
+                "    def save(self):\n"
+                "        return self.get_ordering_queryset()\n"
+                "\n"
+                "class Thing(Sortable):\n"
+                "    def get_ordering_queryset(self):\n"
+                "        return []\n"
+                "\n"
+                "def listing(qs, user):\n"
+                "    return qs.visible_to_user(user)\n")
+    _write_file(tmp_path, "refs.py",
+                "from enum import Enum\n"
+                "\n"
+                "class Color(Enum):\n"
+                "    RED = 'red'\n"
+                "\n"
+                "class HeaderBlock:\n"
+                "    pass\n"
+                "\n"
+                "class ImageBlock:\n"
+                "    pass\n"
+                "\n"
+                "BlockModel = HeaderBlock | ImageBlock\n"
+                "REGISTRY = {Color.RED.value: (HeaderBlock)}\n"
+                "\n"
+                "class Schema:\n"
+                "    @classmethod\n"
+                "    def model_validate(cls, data):\n"
+                "        return data\n"
+                "\n"
+                "def load(data):\n"
+                "    return Schema.model_validate(data)\n"
+                "\n"
+                "class BaseMutation:\n"
+                "    pass\n"
+                "\n"
+                "class CreateThing(BaseMutation):\n"
+                "    class Arguments:\n"
+                "        name = 'x'\n"
+                "\n"
+                "class PlainOuter:\n"
+                "    class Arguments:\n"
+                "        name = 'y'\n"
+                "    class Inner:\n"
+                "        pass\n")
+    _write_file(tmp_path, "conftest.py",
+                "class Custom:\n"
+                "    def _fixture_teardown(self):\n"
+                "        return 1\n")
+    root = str(tmp_path)
+    records = analyze(root)
+    graph = build_graph(records)
+    add_resolved_edges(graph, records, root)
+    report = detect_ghosts(records, graph, root=root)
+    symbols = {(_norm_path(s["path"]), s["name"])
+               for s in report["symbols"]}
+    for live in (("hooks.py", "thing_filter_search"),
+                 ("hooks.py", "resolve_thing"),
+                 ("hooks.py", "enter_Field"),
+                 ("hooks.py", "leave"),
+                 ("hooks.py", "on_success"),
+                 ("hooks.py", "db_for_write"),
+                 ("hooks.py", "get_translated_keys"),
+                 ("models.py", "visible_to_user"),
+                 ("models.py", "get_ordering_queryset"),
+                 ("refs.py", "Color"),
+                 ("refs.py", "HeaderBlock"),
+                 ("refs.py", "ImageBlock"),
+                 ("refs.py", "Schema"),
+                 ("conftest.py", "_fixture_teardown")):
+        assert live not in symbols, live
+    # Controls stay ghosts. Duplicate names across classes in one
+    # file collapse to one symbol node, so count the raw list where
+    # a live hook and a plain control share a name and file.
+    assert ("hooks.py", "helper_method") in symbols
+    assert ("models.py", "never_called_qs_method") in symbols
+    assert ("plain_router.py", "db_for_read") in symbols
+    assert ("refs.py", "Inner") in symbols
+    for control in (("plain.py", "filter_is_live"),
+                    ("plain.py", "resolve_thing"),
+                    ("plain.py", "on_success"),
+                    ("plain.py", "db_for_write")):
+        assert control in symbols, control
+    names = [s["name"] for s in report["symbols"]]
+    # Arguments: Mutation inner live, plain inner ghost.
+    assert names.count("Arguments") == 1

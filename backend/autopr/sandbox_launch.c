@@ -26,10 +26,12 @@
 #define _GNU_SOURCE
 #define _XOPEN_SOURCE 700
 
+#include <dirent.h>
 #include <errno.h>
 #include <ftw.h>
 #include <grp.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,6 +105,67 @@ static int valid_dir(const char *path, const char *prefix) {
     return 1;
 }
 
+/* --reap: kill every surviving process of the job UID before the API
+ * releases the UID slot. A detached setsid grandchild otherwise keeps
+ * the UID and gains owner access to the next job that reuses it. The
+ * API user cannot signal another UID, so this runs here as root.
+ * Loops until a full /proc scan finds none (a not-yet-killed process
+ * can fork; the next scan catches the child). Zombies are skipped:
+ * they hold no access and only their parent can clear them. */
+static int reap_uid(void) {
+    int attempt;
+    for (attempt = 0; attempt < 100; attempt++) {
+        DIR *proc = opendir("/proc");
+        struct dirent *entry;
+        int found = 0;
+        if (!proc) {
+            perror("sandbox-launch: opendir /proc");
+            return -1;
+        }
+        while ((entry = readdir(proc)) != NULL) {
+            char status_path[64];
+            char line[256];
+            FILE *f;
+            long pid;
+            char *end = NULL;
+            int zombie = 0;
+            long euid = -1;
+            pid = strtol(entry->d_name, &end, 10);
+            if (!end || *end != '\0' || pid <= 1 || pid == getpid()) {
+                continue;
+            }
+            snprintf(status_path, sizeof(status_path),
+                     "/proc/%ld/status", pid);
+            f = fopen(status_path, "r");
+            if (!f) {
+                continue; /* exited between scan and open */
+            }
+            while (fgets(line, sizeof(line), f)) {
+                if (strncmp(line, "State:", 6) == 0) {
+                    zombie = strchr(line, 'Z') != NULL;
+                } else if (strncmp(line, "Uid:", 4) == 0) {
+                    long ruid;
+                    if (sscanf(line + 4, "%ld %ld", &ruid, &euid) != 2) {
+                        euid = -1;
+                    }
+                }
+            }
+            fclose(f);
+            if (euid == (long)g_uid && !zombie) {
+                found = 1;
+                kill((pid_t)pid, SIGKILL);
+            }
+        }
+        closedir(proc);
+        if (!found) {
+            return 0;
+        }
+        usleep(20000);
+    }
+    fprintf(stderr, "sandbox-launch: reap did not converge\n");
+    return -1;
+}
+
 static void scrub_env(const char *home) {
     static const char *keep[] = {
         "LANG", "CI", "PIP_NO_CACHE_DIR", "PIP_DISABLE_PIP_VERSION_CHECK",
@@ -131,6 +194,7 @@ int main(int argc, char **argv) {
     long uid;
     const char *workspace, *home;
     int prepare = 0;
+    int reap = 0;
     int i = 4;
 
     if (argc < 6) {
@@ -159,6 +223,9 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "--prepare") == 0) {
         prepare = 1;
         i++;
+    } else if (strcmp(argv[i], "--reap") == 0) {
+        reap = 1;
+        i++;
     }
     if (i >= argc || strcmp(argv[i], "--") != 0 || i + 1 >= argc) {
         fprintf(stderr, "sandbox-launch: missing command\n");
@@ -171,6 +238,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "sandbox-launch: prepare failed\n");
             return 126;
         }
+    }
+    if (reap) {
+        return reap_uid() == 0 ? 0 : 126;
     }
 
     /* Irreversible drop. Order matters: groups, gid, then uid. */

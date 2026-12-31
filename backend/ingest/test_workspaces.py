@@ -123,7 +123,8 @@ def test_report_carries_detected_workspaces(tmp_path, capsys):
     _pkg(tmp_path, "packages/core", {"name": "core"})
     (tmp_path / "packages" / "core" / "index.js").write_text(
         "export const x = 1;\n")
-    assert main(["--report", str(tmp_path)]) == 0
+    # Exit 3: the unimported workspace index.js is a ghost file.
+    assert main(["--report", str(tmp_path)]) == 3
     payload = json.loads(capsys.readouterr().out)
     assert payload["workspaces"] == [{"name": "core",
                                        "path": "packages/core"}]
@@ -131,6 +132,6 @@ def test_report_carries_detected_workspaces(tmp_path, capsys):
     plain = tmp_path / "plain"
     plain.mkdir()
     (plain / "main.py").write_text("x = 1\n")
-    assert main(["--report", str(plain)]) == 0
+    assert main(["--report", str(plain)]) == 3  # lone main.py ghosts
     payload = json.loads(capsys.readouterr().out)
     assert payload["workspaces"] == []

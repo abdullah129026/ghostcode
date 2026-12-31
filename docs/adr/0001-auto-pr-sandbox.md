@@ -100,7 +100,9 @@ in the same $0 single container:
    user nor test code can rewrite it.
 
 Residual risk, unchanged in kind: no network isolation (egress and
-localhost API reachable from tests), no cgroup (a setsid grandchild
-keeps its job UID and rlimits and can burn CPU/network, but cannot
-read the API or another job), resource exhaustion within rlimits.
+localhost API reachable from tests), no cgroup, resource exhaustion
+within rlimits. A setsid grandchild keeps its job UID only until job
+end, when the launcher reaps every process of that UID; the UID slot
+is released only after a successful reap, so a survivor cannot
+inherit the next job that reuses the UID.
 The container/gVisor upgrade path stands.

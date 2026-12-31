@@ -581,6 +581,16 @@ def call_edges(root, records):
     source_roots = _source_roots(records)
     workspaces = workspace_map(root)
     aliases = tsconfig_aliases(root)
+    # Method name -> files defining it, for untyped receivers: a
+    # `qs.visible_to_user()` call whose method lives in exactly one
+    # file can only mean that method, however the receiver got its
+    # type. A name defined in several files stays ambiguous.
+    method_files = {}
+    for record in records:
+        for d in record["defs"]:
+            if d["kind"] == "method":
+                method_files.setdefault(d["name"], set()).add(
+                    record["path"])
     for record in records:
         named, default, namespace = _import_bindings(root, record,
                                                      source_roots, workspaces, aliases)
@@ -593,7 +603,8 @@ def call_edges(root, records):
                 continue
             hits = _resolve_call(root, by_path, record, named, default,
                                  namespace, local_defs, name, receiver,
-                                 source_roots, workspaces, aliases)
+                                 source_roots, workspaces, aliases,
+                                 method_files)
             for hit in hits:
                 key = (record["path"],) + hit + ("call",)
                 if key not in seen:
@@ -641,7 +652,7 @@ def _resolve_arg(root, by_path, record, named, default, namespace,
 
 def _resolve_call(root, by_path, record, named, default, namespace,
                   local_defs, name, receiver, source_roots=(),
-                  workspaces=None, aliases=None):
+                  workspaces=None, aliases=None, method_files=None):
     if receiver is None:
         if name in local_defs:
             return [(record["path"], kind, name) for kind in local_defs[name]]
@@ -659,7 +670,12 @@ def _resolve_call(root, by_path, record, named, default, namespace,
         # method with this name keeps it live. False negatives beat
         # false positives: a missed ghost is a shrug, a live method
         # flagged as dead kills trust.
-        return [(record["path"], "method", name)]
+        hits = [(record["path"], "method", name)]
+        base = receiver.split(".")[0]
+        if "class" in local_defs.get(base, ()):
+            # `Schema.model_validate()`: the class is used too.
+            hits.append((record["path"], "class", base))
+        return hits
     base = receiver.split(".")[0]
     # Attribute receivers recorded whole (`self.store = Store()` ->
     # receiver_types["self.store"]) resolve before the base name, so
@@ -680,7 +696,28 @@ def _resolve_call(root, by_path, record, named, default, namespace,
         # often enough (from pkg import submodule) to be worth the chase
         hit = _resolve_name(root, by_path, named[base][0], name, set(),
                             source_roots, workspaces, aliases)
-        return [hit] if hit else []
+        if hit:
+            return [hit]
+        # `Color.RED.value`, `Schema.model_validate(...)`: attribute
+        # access on an imported class uses the class itself, even
+        # when the attribute is not a repo def.
+        target, exported = named[base]
+        hit = _resolve_name(root, by_path, target, exported, set(),
+                            source_roots, workspaces, aliases)
+        return [hit] if hit and hit[1] == "class" else []
+    if "class" in local_defs.get(base, ()):
+        # Same-file class attribute access: `Schema.model_validate()`,
+        # `Color.RED.value` in a container. The class is used.
+        return [(record["path"], "class", base)]
+    if method_files:
+        # Untyped receiver, method defined in exactly one file:
+        # `qs.visible_to_user()` where only managers.py defines it.
+        # The receiver type is unknowable, but no other repo method
+        # can be meant. Ambiguous names (several files) stay open;
+        # override dispatch for those is handled in ghosts.py.
+        files = method_files.get(name, set())
+        if len(files) == 1 and "_" in name:
+            return [(next(iter(files)), "method", name)]
     return []
 
 

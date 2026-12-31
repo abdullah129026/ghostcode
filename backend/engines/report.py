@@ -98,7 +98,7 @@ def _export_graph(graph, records, ghost_paths):
 
 def build_report(records, graph, sources, repo_label="local",
                  previous_report=None, workspaces=None, history=None,
-                 root=None):
+                 root=None, config=None, min_confidence=None):
     """Assemble the full analysis report from pipeline outputs.
 
     previous_report, when given, is the last report for the same repo:
@@ -113,8 +113,11 @@ def build_report(records, graph, sources, repo_label="local",
     Detection only for now: resolution still treats the repo as one
     root, so no ghost verdict depends on this list yet.
     """
-    ghosts = detect_ghosts(records, graph, root=root)
+    ghosts = detect_ghosts(records, graph, root=root, config=config)
     scored = deadcode.score_ghosts(ghosts, records, sources)
+    if min_confidence is not None:
+        scored = [g for g in scored
+                  if g["confidence"] >= min_confidence]
     cost_summary = cost.summarize(scored, records, graph, sources)
     debt_report = debt.analyze_debt(records, graph, sources)
     enriched = cost_summary["ghosts"]
@@ -130,6 +133,7 @@ def build_report(records, graph, sources, repo_label="local",
                                if g["ghost_kind"] == "file"),
             "ghost_symbols": sum(1 for g in enriched
                                  if g["ghost_kind"] == "symbol"),
+            "chain_dead_symbols": len(ghosts.get("chain_dead", [])),
             "ghost_loc": cost_summary["ghost_loc"],
             "annual_burn_usd": cost_summary["annual_burn_usd"],
             "debt": {
@@ -139,6 +143,9 @@ def build_report(records, graph, sources, repo_label="local",
             },
         },
         "ghosts": enriched,
+        # Separate lower-confidence tier, never scored or auto-PR'd:
+        # only reachable from dead code (see ingest.ghosts).
+        "chain_dead": ghosts.get("chain_dead", []),
         "workspaces": list(workspaces or []),
         "debt": debt_report,
         "graph": _export_graph(graph, records, ghost_paths),

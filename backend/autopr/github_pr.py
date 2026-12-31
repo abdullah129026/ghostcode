@@ -246,16 +246,26 @@ def restore_git_state(root: str, state: dict) -> None:
     """Undo any .git tampering by the test run; verify HEAD is the
     commit that was created before the tests, nothing else pushes."""
     git_dir = os.path.join(root, ".git")
-    if not os.path.isdir(git_dir):
+    # Never follow symlinks here: test code owns the clone and could
+    # point .git (or a state file) at another job's clone, turning
+    # this restore into a write-as-API-user into that job.
+    if os.path.islink(git_dir) or not os.path.isdir(git_dir):
         raise GitError("git_failed", "clone .git directory was replaced")
     for rel, content in state["files"].items():
         path = os.path.join(git_dir, rel)
+        parent = os.path.dirname(path)
+        if os.path.islink(parent):
+            os.remove(parent)
         if content is None:
             if os.path.lexists(path):
                 os.remove(path)
         else:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "wb") as f:
+            os.makedirs(parent, exist_ok=True)
+            if os.path.islink(path):
+                os.remove(path)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                         | os.O_NOFOLLOW, 0o660)
+            with os.fdopen(fd, "wb") as f:
                 f.write(content)
     if _head_sha(root) != state["head"]:
         raise GitError(

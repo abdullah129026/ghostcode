@@ -60,6 +60,41 @@ Docker and Render/Vercel configs are in the repo (`backend/Dockerfile`,
 `render.yaml`, `frontend/vercel.json`). The backend runs fine on
 Render's free tier; cold starts are expected.
 
+## CI use: config, suppression, exit codes
+
+`--ghosts` and `--report` exit `3` when ghosts are found (with
+`--report`, ghosts at or above the confidence threshold), `0` when
+clean, `2` on bad input or bad config. A `.pre-commit-hooks.yaml`
+ships at the repo root; it needs `backend/` on `PYTHONPATH` until
+GhostCode is packaged for pip.
+
+Silence a known false positive three ways:
+
+```python
+def kept():  # ghostcode: ignore
+    ...
+```
+
+A `ghostcode: ignore` comment on a definition line (or the line
+above) hides that symbol; one in the first five lines hides the
+whole file. Or configure the analyzed repo's `pyproject.toml`:
+
+```toml
+[tool.ghostcode]
+exclude = ["vendor/*", "generated/**"]
+ignore_names = ["legacy_*"]
+min_confidence = 0.85
+```
+
+`--exclude GLOB`, `--ignore-name GLOB`, and `--min-confidence 0..1`
+do the same from the CLI. Unknown config keys are an error, not a
+silent no-op.
+
+Reports also carry a `chain_dead` tier: symbols whose only callers
+are themselves unreachable from any entry point. It is separate
+from ghosts and lower confidence by design, because it depends on
+the entry-point set being complete.
+
 ## What it does not do (v1 scope)
 
 - Python and JavaScript/TypeScript only.
